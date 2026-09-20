@@ -1,63 +1,58 @@
-import pydantic
 import os
 import json
 import gspread
 import pytz
 
 from datetime import datetime
-from pydantic_ai import Agent
 from dotenv import load_dotenv
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
-from oauth2client.service_account import ServiceAccountCredentials
 
-from ..chatbot import memory
+from ..chatbot import memory, gemini
 from utils import config
 
 trigger_words = ["catatan utang", "catat utang", "catatan hutang", "catat hutang", "catatkan utang", "catatkan hutang"]
 
-class Entry(pydantic.BaseModel):
-    nama_pengutang: str
-    barang: str
-    harga: int
-    # keterangan: str
+BILL_PROMPT = """Selidikilah riwayat chat berikut, lalu buat pencatatan utang dari permintaan terakhir.
+Balas HANYA dengan JSON (tanpa teks lain) dalam format:
+{"nama_pembayar": "nama", "entry": [{"nama_pengutang": "nama", "barang": "nama barang", "harga": 10000}]}
+harga harus berupa angka (integer) tanpa titik atau simbol mata uang.
 
-class EntryRequest(pydantic.BaseModel):
-    nama_pembayar: str
-    entry: list[Entry] 
+Percakapan:
+"""
 
-agent = Agent(
-    model=config.GENAI_MODEL,
-    result_type=EntryRequest,
-    system_prompt="selidikilah riwayat chat berikut! buatlah pencatatan utang dari permintaan terakhir",
-)
 
-def parse_response(response):
+def _parse_json(text):
+    cleaned = text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+    return json.loads(cleaned)
+
+
+def parse_response(data):
     now = datetime.now(pytz.timezone('Asia/Jakarta'))
     formatted_date = now.strftime("%d-%m-%Y")
     merged = {}
-    for item in response.data.entry:
-        item_id = item.nama_pengutang.title()
+    for item in data["entry"]:
+        item_id = str(item["nama_pengutang"]).title()
         if item_id in merged:
-            merged[item_id]["barang"] += " + " + item.barang
-            merged[item_id]["harga"] += item.harga
+            merged[item_id]["barang"] += " + " + item["barang"]
+            merged[item_id]["harga"] += int(item["harga"])
         else:
-            merged[item_id] = {"nama_pengutang": item_id, "harga": item.harga, "barang": item.barang}
+            merged[item_id] = {"nama_pengutang": item_id, "harga": int(item["harga"]), "barang": item["barang"]}
     corrected_list = list(merged.values())
-    data = []
+    payer = str(data["nama_pembayar"]).title()
+    rows = []
     for entry in corrected_list:
-        data.append([
+        rows.append([
             formatted_date,
             entry["barang"],
             str(entry["harga"]),
             "",
-            # entry.keterangan,
-            response.data.nama_pembayar.title(),
+            payer,
             entry["nama_pengutang"],
             "Belum diterima",
             "Belum dibayar"
         ])
-    return data
+    return rows
 
 DB_FILE = "database.json"
 
@@ -123,19 +118,26 @@ async def main(update, context):
     )
     try:
         sheet_id = get_room_id(str(update.message.chat.id))
-    except:
+    except Exception:
         sheet_id = await create_new_sheet(update, credentials)
     client = gspread.authorize(credentials)
     spreadsheet = client.open_by_key(sheet_id)
-    sheet_name = spreadsheet.title
     worksheet = spreadsheet.sheet1
     first_empty_row = len(list(filter(None, worksheet.col_values(1)))) + 1
-    prompt = memory.get_chat_history(str(update.message.chat.id))
-    response = await agent.run(prompt)
-    parsed_data = parse_response(response)
-    for data in parsed_data:
-        worksheet.insert_row(data, first_empty_row)
+    prompt = BILL_PROMPT + str(memory.get_chat_history(str(update.message.chat.id)))
+    result = gemini.generate_content(prompt)
+    if result is None:
+        await context.bot.send_message(chat_id=update.message.chat.id, text="Maaf, gagal mencatat utang 😔")
+        return
+    try:
+        data = _parse_json(result.text)
+        parsed_data = parse_response(data)
+    except (json.JSONDecodeError, KeyError, ValueError):
+        await context.bot.send_message(chat_id=update.message.chat.id, text="Maaf, gagal mencatat utang 😔")
+        return
+    for row in parsed_data:
+        worksheet.insert_row(row, first_empty_row)
     message = f"Catatan utang berhasil diupdate!! silakan periksa link berikut: https://docs.google.com/spreadsheets/d/{sheet_id}/edit !"
     await context.bot.send_message(chat_id=update.message.chat.id, text=message)
-    memory.store_message(chatroom_id=str(update.message.chat.id), message=f"safi: {message}")
+    memory.store_message(chatroom_id=str(update.message.chat.id), message=f"{config.BOT_NAME}: {message}")
     return

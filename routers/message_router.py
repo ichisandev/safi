@@ -2,8 +2,8 @@ import re
 import traceback
 
 from utils import logger, config
-from servicess.chatbot import memory, chatbot, regex, autochat
-from servicess.embed_component import poll, generate_image, bill_note
+from services.chatbot import memory, chatbot, regex, autochat
+from services.embed_component import poll, generate_image, bill_note
 
 
 async def route(update, context):

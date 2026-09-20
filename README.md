@@ -1,93 +1,172 @@
-# safi
+# Safi
 
+Safi is a friendly, Indonesian-speaking Telegram chatbot powered by an
+OpenAI-compatible LLM (via [OpenRouter](https://openrouter.ai)). It behaves as a
+warm, supportive virtual companion and also exposes a few utility "skills" such as
+creating polls, generating images, and recording informal debt notes into Google
+Sheets.
 
+## Features
 
-## Getting started
+- **Conversational chatbot** — Replies in Bahasa Indonesia via an OpenRouter chat
+  model, guided by a persona system prompt (`utils/config.py`). Keeps a rolling
+  per-chat message history.
+- **Name-triggered engagement** — Responds when addressed by name (`safi`, `saf`, `fi`)
+  and can auto-engage in configured channels via a random "gacha" mechanic.
+- **Image understanding** — Reads photos (and photos in replies) and answers about them
+  using an OpenRouter vision model.
+- **Image generation** — Triggered by words like `gambarkan`, `gambarin`, `editin`
+  (OpenRouter image-capable model).
+- **Poll creation** — Generates a Telegram poll when a request contains `poll`.
+- **Debt notes (catatan utang)** — Parses a chat request into structured debt entries
+  and appends them to a per-room Google Sheet (auto-creating the sheet from a template).
+- **Bounding box detection** — Draws labeled bounding boxes over an image (present but not
+  currently wired into the main router).
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
-
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
-
-## Add your files
-
-- [ ] [Create](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#create-a-file) or [upload](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#upload-a-file) files
-- [ ] [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+## Architecture
 
 ```
-cd existing_repo
-git remote add origin https://gitlab.com/mnurichsan49/safi.git
-git branch -M main
-git push -uf origin main
+main.py                     # Telegram app bootstrap + polling
+└── routers/
+    ├── main_router.py      # Entry dispatch for updates
+    └── message_router.py   # Core routing: trigger detection + feature dispatch
+services/
+├── chatbot/
+│   ├── chatbot.py          # Chat / image-aware replies
+│   ├── memory.py           # Per-chat rolling history + counters + scheduler
+│   ├── gemini.py           # OpenRouter (OpenAI-compatible) client: generate_content()
+│   ├── regex.py            # Builds the "is the bot addressed?" regex
+│   ├── autochat.py         # Random auto-engagement (gacha)
+│   └── content_fetcher.py  # Downloads Telegram images (base64 / PIL)
+├── embed_component/
+│   ├── poll.py             # Poll generation (JSON prompt)
+│   ├── generate_image.py   # OpenRouter image generation
+│   ├── generate_bounding_box.py  # OpenRouter vision object detection + drawing
+│   └── bill_note.py        # Debt parsing (JSON prompt) + Google Sheets writer
+└── agents/
+    └── link_reader.py      # (Disabled) Selenium screenshot of links
+utils/
+├── config.py               # Bot name, nicknames, system prompt, limits
+├── logger.py               # Terminal logging of messages
+└── intent.py               # (Legacy Discord intents; unused)
 ```
 
-## Integrate with your tools
+> Note: the LLM client module is still named `gemini.py` for import compatibility,
+> but it is now a generic OpenAI-compatible client that talks to OpenRouter.
 
-- [ ] [Set up project integrations](https://gitlab.com/mnurichsan49/safi/-/settings/integrations)
+### Request flow
 
-## Collaborate with your team
+1. `main.py` starts a `python-telegram-bot` application in polling mode.
+2. Text and photo messages are routed to `main_router.route` → `message_router.route`.
+3. The message is stored in memory and the router checks whether the bot is addressed
+   (nickname regex) or should auto-engage.
+4. If engaged, it dispatches based on content:
+   - contains `poll` → `poll.main`
+   - contains an image trigger word → `generate_image.main`
+   - contains a debt trigger phrase → `bill_note.main`
+   - otherwise → `chatbot.main`
 
-- [ ] [Invite team members and collaborators](https://docs.gitlab.com/ee/user/project/members/)
-- [ ] [Create a new merge request](https://docs.gitlab.com/ee/user/project/merge_requests/creating_merge_requests.html)
-- [ ] [Automatically close issues from merge requests](https://docs.gitlab.com/ee/user/project/issues/managing_issues.html#closing-issues-automatically)
-- [ ] [Enable merge request approvals](https://docs.gitlab.com/ee/user/project/merge_requests/approvals/)
-- [ ] [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+## Requirements
 
-## Test and Deploy
+- Python 3.10
+- An OpenRouter API key (or any OpenAI-compatible endpoint)
+- (For debt notes) A Google Cloud service account with Sheets + Drive access
 
-Use the built-in continuous integration in GitLab.
+## Configuration
 
-- [ ] [Get started with GitLab CI/CD](https://docs.gitlab.com/ee/ci/quick_start/)
-- [ ] [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/ee/user/application_security/sast/)
-- [ ] [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/ee/topics/autodevops/requirements.html)
-- [ ] [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/ee/user/clusters/agent/)
-- [ ] [Set up protected environments](https://docs.gitlab.com/ee/ci/environments/protected_environments.html)
+Runtime configuration is read from environment variables (via `.env`) and
+`utils/config.py`. See `.env.example` for a template.
 
-***
+Environment variables:
 
-# Editing this README
+| Variable                 | Purpose                                                        |
+| ------------------------ | -------------------------------------------------------------- |
+| `TELEGRAM_BOT_TOKEN`     | Telegram bot token used for polling                            |
+| `LLM_BASE_URL`           | Chat model base URL (default `https://openrouter.ai/api/v1`)   |
+| `LLM_API_KEY`            | OpenRouter API key for the chat model                          |
+| `LLM_MODEL`              | Chat model id (e.g. `google/gemini-2.0-flash-exp:free`)        |
+| `VISION_BASE_URL`        | Vision model base URL (falls back to `LLM_BASE_URL`)           |
+| `VISION_API_KEY`         | Vision model API key (falls back to `LLM_API_KEY`)             |
+| `VISION_MODEL`           | Vision model id (falls back to `LLM_MODEL`)                    |
+| `IMAGE_BASE_URL`         | Image-gen base URL (falls back to `LLM_BASE_URL`)              |
+| `IMAGE_API_KEY`          | Image-gen API key (falls back to `LLM_API_KEY`)                |
+| `IMAGE_MODEL`            | Image-gen model id (e.g. `google/gemini-2.5-flash-image`)      |
+| `NOTE_TEMPLATE_SHEET_ID` | Google Sheet ID used as the debt-note template                 |
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+Additional files expected at runtime (git-ignored):
 
-## Suggestions for a good README
+- `.env` — environment variables above
+- `gapi-credentials.json` — Google service account credentials (debt notes)
+- `database.json` — local mapping of Telegram room IDs → Google Sheet IDs
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+Tunable settings in `utils/config.py`: `BOT_NAME`, `NICKNAME_LIST`,
+`MAX_MESSAGES`, and `SYSTEM_INSTRUCTION` (the persona prompt). The model is chosen
+via the `LLM_MODEL` / `VISION_MODEL` / `IMAGE_MODEL` env vars.
 
-## Name
-Choose a self-explaining name for your project.
-
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
-
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
-
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+> Note: `message_router.py` references some settings (`AUTOCHAT_CHANNEL`,
+> `AUTOCHAT_START_RATE`, `AUTOCHAT_PERIOD`, `AUTOCHAT_SURE_RATE`) that are not
+> currently defined in `config.py`; the related code paths are guarded by
+> `try/except` so they fail silently until those values are added.
 
 ## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+```bash
+# Create and activate a virtual environment
+python3.10 -m venv venv
+source venv/bin/activate
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+# Install the package (and dev extras for testing)
+pip install --upgrade pip
+pip install -e ".[dev]"
+```
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+## Running
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+```bash
+# Copy the env template and fill it in
+cp .env.example .env
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
+# Ensure gapi-credentials.json (optional) and database.json exist for debt notes
+python3 main.py
+```
 
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
+Send a message to your bot on Telegram. Address it by name, e.g.:
 
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+```
+safi apa kabar?
+safi gambarkan kucing astronot
+safi buatkan poll makan siang
+safi catat utang ...
+```
 
-## License
-For open source projects, say how it is licensed.
+## Docker
 
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+```bash
+docker build -t safi:latest .
+docker run -d --name project-safi safi:latest
+```
+
+The image copies `main.py`, `.env`, `gapi-credentials.json`, `database.json`,
+and the `services/`, `routers/`, and `utils/` packages into `/app`.
+
+## Deployment
+
+Deployment is automated via GitHub Actions (`.github/workflows/deploy.yml`).
+On push to the `development` branch (or when a PR is closed), the workflow SSHes
+into a VPS, pulls the latest `development` commit, rebuilds the Docker image, and
+restarts the `project-safi` container.
+
+Required repository secrets: `VPS_KEY` (SSH private key) and `VPS_IP`.
+
+## Testing
+
+```bash
+pytest
+```
+
+(`pytest` and `pytest-cov` are included in the `dev` extras. No test suite ships
+with the repository yet.)
+
+## Author
+
+Muhammad Nur Ichsan

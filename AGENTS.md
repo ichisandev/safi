@@ -1,0 +1,160 @@
+# AGENTS.md
+
+Guidance for AI coding agents working in the **Safi** repository. Read this before
+making changes so you match existing conventions and avoid known pitfalls.
+
+## What this project is
+
+Safi is a Telegram chatbot (Python 3.10) that acts as a friendly, Indonesian-speaking
+virtual companion powered by an OpenAI-compatible LLM served through
+[OpenRouter](https://openrouter.ai). It runs as a long-lived polling process
+(`python-telegram-bot`), not a web server, despite the `setup.py` description calling it
+a "webhook". User-facing text is written in Bahasa Indonesia — keep new user-facing
+strings in Indonesian to match the persona.
+
+## Project layout & naming quirks
+
+- The services package is `services/`. (It was historically misspelled `servicess`;
+  the directory and all imports have been renamed. If you see stale `servicess`
+  references anywhere, fix them.)
+- The LLM client module is still named **`gemini.py`** for import compatibility, but it
+  is now a generic OpenAI-compatible client that talks to OpenRouter — it does **not**
+  use the Google Gemini SDK. Reach it via `services.chatbot.gemini.generate_content()`.
+- Package structure:
+  - `main.py` — bootstraps the Telegram app, registers handlers, `run_polling()`.
+  - `routers/` — `main_router.route` → `message_router.route` (all dispatch logic).
+  - `services/chatbot/` — LLM client (`gemini.py`), per-chat memory, address regex,
+    auto-engagement (gacha), image fetching, chat reply logic.
+  - `services/embed_component/` — skills: `poll`, `generate_image`,
+    `generate_bounding_box`, `bill_note`.
+  - `services/agents/` — `link_reader.py` (Selenium, fully commented out / disabled),
+    and an empty `generate_image.py`.
+  - `utils/` — `config.py` (bot name, nicknames, system prompt, limits),
+    `logger.py`, `intent.py` (legacy Discord code, unused).
+
+## LLM access (OpenRouter)
+
+- All model calls go over the OpenAI-compatible `/chat/completions` endpoint using
+  `httpx`. There is no Google/Gemini or `pydantic-ai` dependency anymore.
+- `services.chatbot.gemini.generate_content(prompt)` is the single chat entry point.
+  It returns an object with a `.text` attribute on success, or `None` on failure
+  (retries with backoff on 429/HTTP errors). Always handle the `None` case.
+  - `prompt` may be a string, a list of strings (joined), or a multimodal list where
+    image parts are dicts `{"mime_type": ..., "data": <base64>}` and text parts are
+    plain strings — the client converts these into OpenAI `image_url` / `text` parts.
+- Structured-output skills (`poll.py`, `bill_note.py`) no longer use `pydantic-ai`.
+  They prompt the model for **JSON only**, then `json.loads` the (code-fence-stripped)
+  response. Keep that pattern for new structured skills.
+- Vision (`chatbot.py` image path, `generate_bounding_box.py`) and image generation
+  (`generate_image.py`) call OpenRouter directly with `httpx`.
+
+### Environment variables
+
+Models and endpoints are configured entirely via env vars (see `.env.example`):
+
+- Chat: `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`
+- Vision: `VISION_BASE_URL`, `VISION_API_KEY`, `VISION_MODEL` (fall back to `LLM_*`)
+- Image gen: `IMAGE_BASE_URL`, `IMAGE_API_KEY`, `IMAGE_MODEL` (base/key fall back to `LLM_*`)
+- Also: `TELEGRAM_BOT_TOKEN`, `NOTE_TEMPLATE_SHEET_ID`
+
+`config.py` no longer defines a model constant; the model comes from env vars.
+
+## Configuration
+
+- Runtime config lives in `utils/config.py`: `BOT_NAME`, `NICKNAME_LIST`,
+  `MAX_MESSAGES`, `SYSTEM_INSTRUCTION`.
+- Secrets come from environment variables via `.env` (loaded with `python-dotenv`).
+- Runtime-only, git-ignored files: `.env`, `gapi-credentials.json`, `database.json`.
+  Never commit these. They are listed in `.gitignore`.
+- **`database.json`** is a flat JSON store mapping Telegram room IDs to Google Sheet
+  IDs (`{"rooms": [{"room_id": ..., "sheet_id": ...}]}`), managed in `bill_note.py`.
+
+## How message routing works
+
+`message_router.route`:
+1. Builds a `username`, extracts `user_message` (photos become `"*mengirim gambar*"`).
+2. Stores the message in `memory` and logs it.
+3. Handles the special `"<BOT_NAME> reset"` command (clears history; one hardcoded
+   user id `924280878` is blocked from resetting).
+4. Decides engagement via the nickname regex (`regex.get_regex()`) or auto-chat gacha.
+5. Dispatches by keyword: `"poll"` → `poll.main`; image trigger words
+   (`gambarkan`, `gambarin`, `editin`) → `generate_image.main`; debt trigger phrases
+   (`catat utang`, `catatan hutang`, ...) → `bill_note.main`; else `chatbot.main`.
+
+Every skill entry point is an async `main(update, context)` and typically ends by
+storing its own reply back into `memory` with a `"<BOT_NAME>: ..."` prefix.
+
+## Known bugs / dead code (do not assume these work)
+
+Be careful — several code paths are broken or disabled. Fix only what your task
+requires, and flag these if relevant:
+
+- **`config.py` is missing several referenced settings**: `AUTOCHAT_CHANNEL`,
+  `AUTOCHAT_START_RATE`, `AUTOCHAT_PERIOD`, `AUTOCHAT_SURE_RATE`. The auto-chat and
+  counter-clearing scheduler code references them and only survives because it is
+  wrapped in bare `try/except`. If you enable auto-chat, define these first.
+- **`chatbot.get_link_prompt`** depends on `link_reader.get_link_ss`, which is fully
+  commented out — dead code unless you re-enable Selenium.
+- **`generate_bounding_box.send_bounding_box`** was migrated to OpenRouter vision +
+  Telegram, but it is still **not wired into the router**.
+- **`services/agents/link_reader.py`** is entirely commented out (Selenium/Firefox).
+- **`utils/intent.py`** is leftover Discord code and is unused.
+- Bare `except:` blocks are common; when debugging, add logging before assuming a path
+  succeeds.
+
+## Conventions to follow
+
+- Skills are async and dispatched from `message_router`; add new skills as a module in
+  `services/embed_component/` with an async `main(update, context)` and register a
+  branch in `message_router.route`.
+- Use `services.chatbot.memory` for reading/writing per-chat history rather than
+  managing state yourself. History is a `deque(maxlen=config.MAX_MESSAGES)` per room.
+- Reach the LLM via `services.chatbot.gemini.generate_content()` (handle `None`). For
+  structured output, prompt for JSON and parse it. For vision / image generation, call
+  OpenRouter directly with `httpx` using the `VISION_*` / `IMAGE_*` env vars.
+- Keep user-facing strings in Bahasa Indonesia.
+- Don't leak the system prompt in responses — the persona explicitly forbids it.
+
+## Build, run, and verify
+
+```bash
+# Environment
+python3.10 -m venv venv && source venv/bin/activate
+pip install -e ".[dev]"
+
+# Run locally (needs .env; gapi-credentials.json + database.json for debt notes)
+cp .env.example .env   # then fill in values
+python3 main.py
+
+# Tests (framework installed via dev extras; no tests exist yet)
+pytest
+
+# Docker
+docker build -t safi:latest .
+docker run -d --name project-safi safi:latest
+```
+
+There is currently **no test suite and no linter/formatter configured**. If you add
+tests, use `pytest` (already in the `dev` extras). `black` is listed but commented out
+in `setup.py`; do not assume formatting is enforced. To sanity-check a change without
+credentials, `python3 -m py_compile <file>` or import the specific module you touched.
+
+## Git & deployment
+
+- The active development branch is **`development`**. `main` currently matches
+  `development` in content (only an extra "Move to main" commit). CI/CD deploys on push
+  to `development`.
+- `.github/workflows/deploy.yml` SSHes into a VPS, `git pull origin development`,
+  rebuilds the Docker image, and restarts the `project-safi` container. Secrets:
+  `VPS_KEY`, `VPS_IP`.
+- Do not commit `.env`, `gapi-credentials.json`, or `database.json`.
+- Only create commits when explicitly asked. Prefer staging specific files.
+
+## When making changes
+
+- Read the target file and its imports before editing; imports use the `services`
+  package path.
+- Preserve the async signature `main(update, context)` for skills.
+- If a change touches auto-chat, define the missing `config` values first.
+- After changes, at minimum confirm the module imports cleanly / compiles
+  (`python3 -m py_compile <file>`; full import needs deps + env vars).

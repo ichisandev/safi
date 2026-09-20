@@ -9,15 +9,11 @@ install_requires = [
     "dotenv",
     "pytz",
     # "SQLAlchemy>=2.0.23, <3",
-    ## gen ai
-    "openai>=1, <2",  # might need later, openai client
-    "google-generativeai",
-    "google-genai",
+    ## gen ai (OpenRouter, OpenAI-compatible over httpx)
+    "httpx==0.27.2",
     "pillow",
-    "pydantic-ai==0.0.16",
-    "pydantic_core==2.27.2",
     "tiktoken>=0, <1",  # might need later, token counter
-    ## google-api
+    ## google-api (Google Sheets debt notes)
     "google-auth",
     "google-auth-oauthlib",
     "google-auth-httplib2",
@@ -27,10 +23,6 @@ install_requires = [
     ## file reader
     "python-multipart>=0, <1",  # file upload
     "instructor>=1, <2",  # also output guardrails
-    # "nltk>=3, <4",  # might need later, natural language processing
-    # "babel>=2, <3", # might need later, international datetime
-    "httpx==0.27.2",
-    "selenium",
 ]
 
 extras_require = {

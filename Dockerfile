@@ -17,7 +17,7 @@ RUN pip install --no-cache-dir --upgrade pip && \
 
 # Copy the required files
 COPY main.py .env gapi-credentials.json database.json ./
-COPY servicess ./servicess
+COPY services ./services
 COPY routers ./routers
 COPY utils ./utils
 

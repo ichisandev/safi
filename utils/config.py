@@ -1,6 +1,6 @@
 BOT_NAME = "safi"
 NICKNAME_LIST = ["safi", "saf", "fi"]
-GENAI_MODEL = "gemini-2.0-flash"
+# LLM model is configured via the LLM_MODEL env var (OpenRouter). See .env.example.
 MAX_MESSAGES = 30
 SYSTEM_INSTRUCTION = """
 ### Identitas Bot

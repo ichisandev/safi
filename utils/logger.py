@@ -1,4 +1,4 @@
-from servicess.chatbot import memory
+from services.chatbot import memory
 from utils import config
 
 # print message info in terminal
