@@ -1,49 +1,348 @@
-import re
+import asyncio
+import io
+import os
 import textwrap
+import time
+
+from telegram.error import BadRequest, TelegramError
 
 from utils import config
+from utils.logger import logger
+from memory import store
+from . import brain, content_fetcher, gemini, media, tools
 
-from . import memory, gemini, content_fetcher
-from ..agents import link_reader
-
-
-async def get_image_prompt(photo, text, context):
-    image_base_64 = await content_fetcher.get_image_base64(photo, context)
-    prompt = [
-        {"mime_type": "image/jpeg", "data": image_base_64},
-        str(text) if text is not None else "Jelaskan gambar ini",
-    ]
-    return prompt
+_CHUNK_WIDTH = 4000  # Telegram caps messages at 4096 chars
+_STREAM_EDIT_INTERVAL = 1.0  # seconds between progressive streaming edits
+PASSIVE_FACT_EXTRACTION = os.environ.get("PASSIVE_FACT_EXTRACTION", "1").strip().lower() not in ("0", "false", "no")
+_NAME_PREFIXES = tuple(f"{n}:" for n in {config.BOT_NAME, config.BOT_NAME.capitalize(), "safi", "Safi"})
 
 
-def get_link_prompt(message):
-    links = re.findall(r"https://[^\s\"'>]+", str(message.text))
-    images = [link_reader.get_link_ss(link) for link in links]
-    prompt = [{"mime_type": "image/jpeg", "data": image} for image in images]
-    prompt.append(message.text)
-    return prompt
+def strip_name_prefix(text: str) -> str:
+    text = text.lstrip()
+    for p in _NAME_PREFIXES:
+        if text.startswith(p):
+            return text[len(p):].lstrip()
+    return text
+
+
+def chunk_text(text, width=_CHUNK_WIDTH):
+    """Split ``text`` into Telegram-sized chunks, preferring paragraph/line breaks
+    and cleanly closing/reopening fenced code blocks across chunk boundaries.
+    """
+    if not text or len(text) <= width:
+        return [text]
+
+    chunks: list[str] = []
+    remaining = text
+    while remaining:
+        if len(remaining) <= width:
+            chunks.append(remaining)
+            break
+
+        has_fence = "```" in remaining[:width]
+        limit = max(1, width - 4) if has_fence else width
+        window = remaining[:limit]
+
+        cut = window.rfind("\n\n")
+        if cut >= limit // 2:
+            cut += 2
+        else:
+            nl = window.rfind("\n")
+            if nl > 0:
+                cut = nl + 1
+            else:
+                sp = window.rfind(" ")
+                cut = (sp + 1) if sp > 0 else limit
+
+        piece = remaining[:cut]
+        rest = remaining[cut:]
+
+        open_fence: str | None = None
+        if has_fence:
+            for line in piece.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("```"):
+                    if open_fence is None:
+                        open_fence = stripped[:32]
+                    else:
+                        open_fence = None
+
+        if open_fence is not None and rest:
+            piece = piece.rstrip("\n") + "\n```"
+            remaining = f"{open_fence}\n" + rest.lstrip("\n")
+        else:
+            remaining = rest
+
+        chunks.append(piece)
+
+    return chunks or [text]
+
+
+async def _photo_of(message):
+    """The photo (or image document) in the message, or in the message it replies to."""
+    if message.photo:
+        return message.photo[-1]
+    doc = getattr(message, "document", None)
+    if doc is not None and media.classify_attachment(
+        getattr(doc, "file_name", ""), getattr(doc, "mime_type", None)
+    ) == "image":
+        return doc
+    reply = message.reply_to_message
+    if reply and reply.photo:
+        return reply.photo[-1]
+    if reply:
+        rdoc = getattr(reply, "document", None)
+        if rdoc is not None and media.classify_attachment(
+            getattr(rdoc, "file_name", ""), getattr(rdoc, "mime_type", None)
+        ) == "image":
+            return rdoc
+    return None
+
+
+async def _attachment_context(message, context) -> str | None:
+    """Transcribe voice/audio or extract text from a document attachment, if any."""
+    voice = getattr(message, "voice", None) or getattr(message, "audio", None)
+    if voice is not None:
+        try:
+            tg_file = await context.bot.get_file(voice.file_id)
+            raw = bytes(await tg_file.download_as_bytearray())
+            fname = getattr(voice, "file_name", None) or "voice.ogg"
+            transcript = await asyncio.to_thread(media.transcribe_audio, raw, fname)
+            if transcript:
+                return f"### Transkrip pesan suara pengguna ({fname})\n{transcript}"
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed processing Telegram audio: %s", exc)
+        return None
+
+    doc = getattr(message, "document", None)
+    if doc is not None:
+        fname = getattr(doc, "file_name", None) or "file.txt"
+        mime = getattr(doc, "mime_type", None)
+        kind = media.classify_attachment(fname, mime)
+        if kind == "document":
+            try:
+                tg_file = await context.bot.get_file(doc.file_id)
+                raw = bytes(await tg_file.download_as_bytearray())
+                doc_text = await asyncio.to_thread(media.extract_document_text, raw, fname)
+                if doc_text:
+                    return f"### Isi dokumen yang dikirim pengguna ({fname})\n{doc_text}"
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed processing Telegram document: %s", exc)
+    return None
+
+
+def _reply_context(message) -> str | None:
+    reply = getattr(message, "reply_to_message", None)
+    if not reply:
+        return None
+    text = (getattr(reply, "text", None) or getattr(reply, "caption", None) or "").strip()
+    if not text:
+        return None
+    author = getattr(getattr(reply, "from_user", None), "first_name", None) or "Seseorang"
+    return f"### Pesan yang dibalas pengguna\n{author}: {text}"
+
+
+async def _learn(user_id, guild_id, text, channel_id):
+    try:
+        await asyncio.to_thread(brain.extract_facts, user_id, guild_id, text, channel_id=channel_id)
+        await asyncio.to_thread(brain.maybe_compact, channel_id)
+    except Exception as e:
+        logger.error("Background learn failed: %s", e)
+
+
+async def passive_learn(user_id, guild_id, text, channel_id):
+    """Background compaction + optional gated fact extraction for non-engaged messages."""
+    try:
+        if PASSIVE_FACT_EXTRACTION:
+            await asyncio.to_thread(brain.extract_facts, user_id, guild_id, text, channel_id=channel_id)
+        if store.unsummarized_count(channel_id) >= config.SUMMARY_THRESHOLD:
+            await asyncio.to_thread(brain.maybe_compact, channel_id)
+    except Exception as e:
+        logger.error("Passive learn failed: %s", e)
+
+
+async def _reply(message, context, text):
+    """Reply to ``message``; if it was deleted meanwhile, send a plain message instead.
+    Returns the sent message."""
+    try:
+        return await message.reply_text(text)
+    except BadRequest as e:
+        logger.info("Reply failed (%s); sending without reply", e)
+        return await context.bot.send_message(chat_id=message.chat.id, text=text)
+
+
+async def _run_status(message, context, steps, status):
+    """Consume step lines and streaming deltas from ``steps`` until ``None``;
+    post the status message on the first event and edit it on later ones."""
+    lines = []
+    last_edit = 0.0
+    last_rendered = ""
+    while True:
+        item = await steps.get()
+        if item is None:
+            return
+        if isinstance(item, tuple) and len(item) == 2:
+            kind, payload = item
+        else:
+            kind, payload = "step", item
+
+        if kind == "step":
+            lines.extend(payload)
+            text = tools.status_text(lines)
+            force = True
+        elif kind == "delta":
+            preview = strip_name_prefix(payload)
+            if not preview or len(preview) < 12:
+                continue
+            text = (preview[: _CHUNK_WIDTH - 2] + " ▌") if len(preview) > _CHUNK_WIDTH - 2 else (preview + " ▌")
+            force = False
+        else:
+            continue
+
+        now = time.monotonic()
+        if not force and (now - last_edit) < _STREAM_EDIT_INTERVAL:
+            continue
+        if text == last_rendered:
+            continue
+
+        try:
+            if status["msg"] is None:
+                status["msg"] = await _reply(message, context, text)
+            else:
+                await status["msg"].edit_text(text)
+            last_edit = now
+            last_rendered = text
+            if force:
+                # Sending a message clears Telegram's typing indicator; restore it.
+                await context.bot.send_chat_action(chat_id=message.chat.id, action="typing")
+        except TelegramError as e:
+            logger.info("Status update failed: %s", e)
+
+
+async def _finish(message, context, status_msg, text):
+    """Turn the status message into ``text``, or reply normally if there is none
+    or the edit fails."""
+    if status_msg is not None:
+        try:
+            await status_msg.edit_text(text)
+            return
+        except TelegramError as e:
+            logger.info("Status edit failed (%s); sending a new message", e)
+    await _reply(message, context, text)
+
+
+async def _execute_pending_actions(message, context, actions: list[dict], chat_id: str, guild_id) -> None:
+    for act in actions:
+        kind = act.get("type")
+        try:
+            if kind == "poll":
+                await context.bot.send_poll(
+                    chat_id=message.chat.id,
+                    question=act["question"],
+                    options=act["options"],
+                    is_anonymous=False,
+                )
+                store.store_message(
+                    chat_id, "assistant",
+                    f"*sending poll, question={act['question']}, options={act['options']}",
+                    guild_id=guild_id,
+                )
+            elif kind == "image" and act.get("bytes"):
+                caption = act.get("caption") or "berikut request gambarmu!😊"
+                with io.BytesIO(act["bytes"]) as buf:
+                    await context.bot.send_photo(chat_id=message.chat.id, photo=buf, caption=caption[:1024])
+                store.store_message(chat_id, "assistant", caption, guild_id=guild_id)
+            elif kind == "file" and act.get("bytes"):
+                fname = act.get("filename") or "output.txt"
+                buf = io.BytesIO(act["bytes"])
+                buf.name = fname
+                await context.bot.send_document(
+                    chat_id=message.chat.id,
+                    document=buf,
+                    caption=f"📄 {fname}",
+                )
+                store.store_message(chat_id, "assistant", f"*sent file {fname}", guild_id=guild_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Failed executing pending action %s: %s", kind, exc)
 
 
 async def main(update, context):
-    if update.message.photo:
-        prompt = await get_image_prompt(update.message.photo[-1], update.message.caption, context)
-    elif update.message.reply_to_message:
-        try:
-            prompt = await get_image_prompt(update.message.reply_to_message.photo[-1], update.message.text, context)
-        except Exception:
-            prompt = memory.get_chat_history(str(update.message.chat.id))
-    else:
-        prompt = memory.get_chat_history(str(update.message.chat.id))
+    message = update.message
+    chat_id = str(message.chat.id)
+    guild_id = None if message.chat.type == "private" else chat_id
+    user_id = str(message.from_user.id)
+    user_text = message.text or message.caption or ""
 
-    result = gemini.generate_content(prompt)
-    if result is None:
-        warning = "Maaf yaa, aku lagi nggak bisa jawab sekarang 😔"
-        await context.bot.send_message(chat_id=update.message.chat.id, text=warning)
-        memory.store_message(chatroom_id=str(update.message.chat.id), message=f"{config.BOT_NAME}: {warning}")
+    extra_parts = []
+    att_ctx = await _attachment_context(message, context)
+    if att_ctx:
+        extra_parts.append(att_ctx)
+    rep_ctx = _reply_context(message)
+    if rep_ctx:
+        extra_parts.append(rep_ctx)
+    extra_context = "\n\n".join(extra_parts) if extra_parts else None
+
+    messages = brain.build_messages(
+        channel_id=chat_id, guild_id=guild_id, user_id=user_id,
+        current_text=user_text, extra_context=extra_context,
+    )
+
+    photo = await _photo_of(message)
+    if photo is not None:
+        b64 = await content_fetcher.get_image_base64(photo, context)
+        messages[-1] = {"role": "user", "content": [
+            {"type": "text", "text": messages[-1]["content"]},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+        ]}
+
+    await context.bot.send_chat_action(chat_id=message.chat.id, action="typing")
+    # Each tool round is shown live in a status message that becomes the reply.
+    loop = asyncio.get_running_loop()
+    steps: asyncio.Queue = asyncio.Queue()
+    status: dict = {"msg": None}
+    pending_actions: list[dict] = []
+
+    def on_step(reasoning, tool_calls):
+        loop.call_soon_threadsafe(steps.put_nowait, ("step", tools.status_lines(reasoning, tool_calls)))
+
+    def on_delta(accumulated_text):
+        loop.call_soon_threadsafe(steps.put_nowait, ("delta", accumulated_text))
+
+    def fetch_image_b64(file_id: str) -> str:
+        fut = asyncio.run_coroutine_threadsafe(
+            content_fetcher.get_file_base64(file_id, context), loop
+        )
+        return fut.result(timeout=15)
+
+    status_task = asyncio.create_task(_run_status(message, context, steps, status))
+    try:
+        result = await asyncio.to_thread(
+            tools.generate_with_tools, messages,
+            guild_id=guild_id, caller_user_id=user_id, channel_id=chat_id,
+            author=message.from_user.first_name, on_step=on_step,
+            on_delta=on_delta,
+            pending_actions=pending_actions,
+            fetch_image_b64=fetch_image_b64,
+        )
+    finally:
+        steps.put_nowait(None)
+        await status_task
+    if result is None and not pending_actions:
+        await _finish(message, context, status["msg"], "Maaf yaa, aku lagi nggak bisa jawab sekarang 😔")
         return
 
-    result_filtered = result.text.replace("safi: ", "").replace("Safi: ", "")
-    for response_part in textwrap.wrap(result_filtered, 1999, expand_tabs=False, replace_whitespace=False, drop_whitespace=False):
-        memory.store_message(chatroom_id=str(update.message.chat.id), message=f"{config.BOT_NAME}: {response_part}")
-        await context.bot.send_message(chat_id=update.message.chat.id, text=response_part)
-    return
+    if result:
+        reply = strip_name_prefix(result)
+        first, *rest = chunk_text(reply)
+        await _finish(message, context, status["msg"], first)
+        for part in rest:
+            await context.bot.send_message(chat_id=message.chat.id, text=part)
+        store.store_message(chat_id, "assistant", reply, guild_id=guild_id)
+    elif status["msg"] is not None:
+        try:
+            await status["msg"].delete()
+        except TelegramError:
+            pass
+
+    await _execute_pending_actions(message, context, pending_actions, chat_id, guild_id)
+    asyncio.create_task(_learn(user_id, guild_id, user_text, chat_id))

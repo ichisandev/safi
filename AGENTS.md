@@ -24,24 +24,32 @@ strings in Indonesian to match the persona.
   - `main.py` — bootstraps the Telegram app, registers handlers, `run_polling()`.
   - `routers/` — `main_router.route` → `message_router.route` (all dispatch logic).
   - `services/chatbot/` — LLM client (`gemini.py`), per-chat memory, address regex,
-    auto-engagement (gacha), image fetching, chat reply logic.
+    image fetching, chat reply logic.
   - `services/embed_component/` — skills: `poll`, `generate_image`,
     `generate_bounding_box`, `bill_note`.
   - `services/agents/` — `link_reader.py` (Selenium, fully commented out / disabled),
     and an empty `generate_image.py`.
-  - `utils/` — `config.py` (bot name, nicknames, system prompt, limits),
-    `logger.py`, `intent.py` (legacy Discord code, unused).
+  - `memory/` — SQLite store.
+  - `utils/` — `config.py` (bot name, nicknames, persona, limits), `logger.py`, `intent.py` (legacy Discord code, unused).
 
 ## LLM access (OpenRouter)
 
 - All model calls go over the OpenAI-compatible `/chat/completions` endpoint using
   `httpx`. There is no Google/Gemini or `pydantic-ai` dependency anymore.
-- `services.chatbot.gemini.generate_content(prompt)` is the single chat entry point.
+- `gemini.chat_message(messages, tools=...)` / `gemini.chat(messages)` are the transport (retries on
+  429/HTTP errors, return `None` on failure). `gemini.generate_content(prompt)` is the one-shot
+  entry for the JSON skills.
   It returns an object with a `.text` attribute on success, or `None` on failure
   (retries with backoff on 429/HTTP errors). Always handle the `None` case.
   - `prompt` may be a string, a list of strings (joined), or a multimodal list where
     image parts are dicts `{"mime_type": ..., "data": <base64>}` and text parts are
     plain strings — the client converts these into OpenAI `image_url` / `text` parts.
+- The chat model is picked at request time via `gemini.get_model()`. The `/model`
+  command (`services/embed_component/model_switch.py`) shows an inline-keyboard menu of
+  `gemini.MODEL_CHOICES` and calls `gemini.set_model()`. This state is **process-global
+  and in-memory** — it applies to every chat and resets to the env/default model on
+  restart. It is registered in `main.py` as a `CommandHandler("model", ...)` plus a
+  `CallbackQueryHandler` matching the `setmodel:` callback prefix (not via the router).
 - Structured-output skills (`poll.py`, `bill_note.py`) no longer use `pydantic-ai`.
   They prompt the model for **JSON only**, then `json.loads` the (code-fence-stripped)
   response. Keep that pattern for new structured skills.
@@ -55,14 +63,35 @@ Models and endpoints are configured entirely via env vars (see `.env.example`):
 - Chat: `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`
 - Vision: `VISION_BASE_URL`, `VISION_API_KEY`, `VISION_MODEL` (fall back to `LLM_*`)
 - Image gen: `IMAGE_BASE_URL`, `IMAGE_API_KEY`, `IMAGE_MODEL` (base/key fall back to `LLM_*`)
-- Also: `TELEGRAM_BOT_TOKEN`, `NOTE_TEMPLATE_SHEET_ID`
+- Also: `TELEGRAM_BOT_TOKEN`, `NOTE_TEMPLATE_SHEET_ID`, `OBSIDIAN_VAULT_PATH`
 
 `config.py` no longer defines a model constant; the model comes from env vars.
 
+## Memory (SQLite)
+
+- `memory/store.py` is the only module that touches SQL. One file (`MEMORY_DB_PATH`, default
+  `memory/safi_memory.db`; `/data/safi_memory.db` in Docker) holds `messages`, `channel_summary`,
+  `facts` (+ `facts_fts` FTS5), `persona`, `prefs`, `reminders`.
+- `services/chatbot/brain.py` builds the prompt: persona -> channel summary -> recalled facts ->
+  last `RECENT_BUFFER` turns. After each reply, `chatbot._learn` extracts facts and compacts the
+  summary in a worker thread. `store.prune_messages` runs daily (job queue in `main.py`).
+- "guild_id" in store/brain means the Telegram chat id for groups and `None` for private chats.
+  Recall is strictly scoped to it so private-chat facts never reach groups. Persona is keyed by
+  chat id (`""` is a global override).
+- Tools (`services/chatbot/tools.py`): `fetch_url`, `recall_memory`, `web_search`, `set_reminder`,
+  `log_feedback`. `generate_with_tools` is blocking; call it via `asyncio.to_thread`.
+- `web_search` (`services/chatbot/websearch.py`) tries the SearXNG sidecar (`SEARXNG_URL`), then
+  Bing via Lightpanda, then `ddgs`, and attaches the top 2 result pages' text. DuckDuckGo is
+  DNS-blocked on the host network.
+- User controls live in `services/embed_component/memory_cmds.py`; reminders are delivered by a
+  30 s `JobQueue` job registered in `main.py`.
+- Persistence caveat: the DB is on disk, so Docker needs the `safi-data` volume at `/data`
+  (compose and `deploy.yml` both mount it).
+
 ## Configuration
 
-- Runtime config lives in `utils/config.py`: `BOT_NAME`, `NICKNAME_LIST`,
-  `MAX_MESSAGES`, `SYSTEM_INSTRUCTION`.
+- Runtime config lives in `utils/config.py`: `BOT_NAME`, `NICKNAME_LIST`, `RECENT_BUFFER`,
+  `SUMMARY_*`, `RETENTION_*`, `ADMIN_IDS`, `DEFAULT_PERSONA`.
 - Secrets come from environment variables via `.env` (loaded with `python-dotenv`).
 - Runtime-only, git-ignored files: `.env`, `gapi-credentials.json`, `database.json`.
   Never commit these. They are listed in `.gitignore`.
@@ -73,28 +102,21 @@ Models and endpoints are configured entirely via env vars (see `.env.example`):
 
 `message_router.route`:
 1. Builds a `username`, extracts `user_message` (photos become `"*mengirim gambar*"`).
-2. Stores the message in `memory` and logs it.
-3. Handles the special `"<BOT_NAME> reset"` command (clears history; one hardcoded
-   user id `924280878` is blocked from resetting).
-4. Decides engagement via the nickname regex (`regex.get_regex()`) or auto-chat gacha.
+2. Stores the message via `store.store_message` and logs it.
+3. Handles `"<BOT_NAME> reset"` (`store.clear_channel`: history + summary, facts kept).
+4. In groups, engages only on a nickname-regex match; private chats always engage.
 5. Dispatches by keyword: `"poll"` → `poll.main`; image trigger words
    (`gambarkan`, `gambarin`, `editin`) → `generate_image.main`; debt trigger phrases
    (`catat utang`, `catatan hutang`, ...) → `bill_note.main`; else `chatbot.main`.
 
 Every skill entry point is an async `main(update, context)` and typically ends by
-storing its own reply back into `memory` with a `"<BOT_NAME>: ..."` prefix.
+storing its own reply with `store.store_message(chat_id, "assistant", ...)`.
 
 ## Known bugs / dead code (do not assume these work)
 
 Be careful — several code paths are broken or disabled. Fix only what your task
 requires, and flag these if relevant:
 
-- **`config.py` is missing several referenced settings**: `AUTOCHAT_CHANNEL`,
-  `AUTOCHAT_START_RATE`, `AUTOCHAT_PERIOD`, `AUTOCHAT_SURE_RATE`. The auto-chat and
-  counter-clearing scheduler code references them and only survives because it is
-  wrapped in bare `try/except`. If you enable auto-chat, define these first.
-- **`chatbot.get_link_prompt`** depends on `link_reader.get_link_ss`, which is fully
-  commented out — dead code unless you re-enable Selenium.
 - **`generate_bounding_box.send_bounding_box`** was migrated to OpenRouter vision +
   Telegram, but it is still **not wired into the router**.
 - **`services/agents/link_reader.py`** is entirely commented out (Selenium/Firefox).
@@ -107,8 +129,7 @@ requires, and flag these if relevant:
 - Skills are async and dispatched from `message_router`; add new skills as a module in
   `services/embed_component/` with an async `main(update, context)` and register a
   branch in `message_router.route`.
-- Use `services.chatbot.memory` for reading/writing per-chat history rather than
-  managing state yourself. History is a `deque(maxlen=config.MAX_MESSAGES)` per room.
+- Use `memory.store` for per-chat history and facts rather than managing state yourself.
 - Reach the LLM via `services.chatbot.gemini.generate_content()` (handle `None`). For
   structured output, prompt for JSON and parse it. For vision / image generation, call
   OpenRouter directly with `httpx` using the `VISION_*` / `IMAGE_*` env vars.
@@ -126,7 +147,7 @@ pip install -e ".[dev]"
 cp .env.example .env   # then fill in values
 python3 main.py
 
-# Tests (framework installed via dev extras; no tests exist yet)
+# Tests
 pytest
 
 # Docker
@@ -134,8 +155,7 @@ docker build -t safi:latest .
 docker run -d --name project-safi safi:latest
 ```
 
-There is currently **no test suite and no linter/formatter configured**. If you add
-tests, use `pytest` (already in the `dev` extras). `black` is listed but commented out
+Tests live in `tests/` (pytest, no network). No linter/formatter is configured. Add tests with `pytest` (already in the `dev` extras). `black` is listed but commented out
 in `setup.py`; do not assume formatting is enforced. To sanity-check a change without
 credentials, `python3 -m py_compile <file>` or import the specific module you touched.
 

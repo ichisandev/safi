@@ -4,7 +4,7 @@ from setuptools import find_packages, setup
 
 install_requires = [
     "apscheduler",
-    "python-telegram-bot",
+    "python-telegram-bot[job-queue]",
     "pandas>=2, <3",
     "dotenv",
     "pytz",
@@ -20,12 +20,19 @@ install_requires = [
     "google-api-python-client",
     "gspread",
     "oauth2client",
+    ## link reading + web search
+    "trafilatura>=1.6",
+    "youtube-transcript-api>=0.6",
+    "ddgs>=9,<10",
     ## file reader
     "python-multipart>=0, <1",  # file upload
+    "pypdf>=4",
     "instructor>=1, <2",  # also output guardrails
 ]
 
 extras_require = {
+    # JS-page fallback via a Lightpanda CDP sidecar
+    "browser": ["playwright>=1.40"],
     "dev": [
         # "mlflow",
         # "black>=18.6b4,<21",

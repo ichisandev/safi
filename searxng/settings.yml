@@ -1,0 +1,22 @@
+# Private SearXNG instance for the bot's web_search tool (not exposed outside
+# the compose network). The secret comes from SEARXNG_SECRET in .env.
+use_default_settings: true
+
+general:
+  # Wikipedia/Wikidata engines refuse to start without a contact URL.
+  contact_url: "mailto:contact@ichisan.dev"
+
+server:
+  limiter: false      # only the bot talks to it
+  image_proxy: false
+
+search:
+  formats: [html, json]  # the bot uses the JSON API
+
+engines:
+  # DNS-blocked by the host ISP; only produces timeouts.
+  - name: duckduckgo
+    disabled: true
+  # Tested on this network (Nov 2026) and left off: bing returns unrelated
+  # results to scrapers, brave rate-limits after a query, qwant denies access.
+  # The default "google cse" + wikipedia engines give good results.

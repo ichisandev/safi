@@ -2,7 +2,8 @@
 
 import json
 
-from ..chatbot import memory, gemini
+from ..chatbot import gemini
+from memory import store
 from utils import config
 
 POLL_PROMPT = """Berdasarkan percakapan berikut, buat poll dalam format JSON:
@@ -19,7 +20,7 @@ def _parse_json(text):
 
 
 async def main(update, context):
-    history = memory.get_chat_history(str(update.message.chat.id))
+    history = store.history_text(str(update.message.chat.id))
     prompt = POLL_PROMPT + str(history)
 
     result = gemini.generate_content(prompt)
@@ -41,8 +42,5 @@ async def main(update, context):
         options=options,
         is_anonymous=False,
     )
-    memory.store_message(
-        chatroom_id=str(update.message.chat.id),
-        message=f"{config.BOT_NAME}: *sending poll, question={question}, options={options}",
-    )
+    store.store_message(str(update.message.chat.id), "assistant", f"*sending poll, question={question}, options={options}")
     return

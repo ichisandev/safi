@@ -3,6 +3,10 @@ build/
 .env
 database.json
 gapi-credentials.json
+*.db
+*.db-wal
+*.db-shm
+feedback.json
 __pycache__/
 project_safi.egg-info/
 .vscode/

@@ -8,7 +8,8 @@ from dotenv import load_dotenv
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
 
-from ..chatbot import memory, gemini
+from ..chatbot import gemini
+from memory import store
 from utils import config
 
 trigger_words = ["catatan utang", "catat utang", "catatan hutang", "catat hutang", "catatkan utang", "catatkan hutang"]
@@ -124,7 +125,7 @@ async def main(update, context):
     spreadsheet = client.open_by_key(sheet_id)
     worksheet = spreadsheet.sheet1
     first_empty_row = len(list(filter(None, worksheet.col_values(1)))) + 1
-    prompt = BILL_PROMPT + str(memory.get_chat_history(str(update.message.chat.id)))
+    prompt = BILL_PROMPT + str(store.history_text(str(update.message.chat.id)))
     result = gemini.generate_content(prompt)
     if result is None:
         await context.bot.send_message(chat_id=update.message.chat.id, text="Maaf, gagal mencatat utang 😔")
@@ -139,5 +140,5 @@ async def main(update, context):
         worksheet.insert_row(row, first_empty_row)
     message = f"Catatan utang berhasil diupdate!! silakan periksa link berikut: https://docs.google.com/spreadsheets/d/{sheet_id}/edit !"
     await context.bot.send_message(chat_id=update.message.chat.id, text=message)
-    memory.store_message(chatroom_id=str(update.message.chat.id), message=f"{config.BOT_NAME}: {message}")
+    store.store_message(str(update.message.chat.id), "assistant", f"{message}")
     return

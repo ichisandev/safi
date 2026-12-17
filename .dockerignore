@@ -1,0 +1,12 @@
+venv/
+__pycache__/
+*.pyc
+*.db
+*.db-wal
+*.db-shm
+.env
+.git/
+.gitignore
+tests/
+database.json
+gapi-credentials.json

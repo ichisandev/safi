@@ -42,7 +42,7 @@ jobs:
           docker stop project-safi || true
           docker rm project-safi || true
           echo "Running the latest image in a new container"
-          docker run -d --name project-safi safi:latest || exit 1
+          docker run -d --name project-safi -v safi-data:/data safi:latest || exit 1
           echo "Pruning dangling images"
           docker image prune -f || exit 1
           EOF
