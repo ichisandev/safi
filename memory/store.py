@@ -188,6 +188,15 @@ CREATE TABLE IF NOT EXISTS scheduled_tasks (
 );
 CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_due ON scheduled_tasks(enabled, next_run_at);
 
+CREATE TABLE IF NOT EXISTS scheduled_task_runs (
+    id      INTEGER PRIMARY KEY,
+    task_id INTEGER NOT NULL,
+    ran_at  INTEGER NOT NULL,
+    status  TEXT NOT NULL,
+    output  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_scheduled_task_runs_task ON scheduled_task_runs(task_id, ran_at DESC);
+
 CREATE TABLE IF NOT EXISTS settings (
     key        TEXT PRIMARY KEY,
     value      TEXT NOT NULL,
@@ -1529,8 +1538,48 @@ def delete_scheduled_task(task_id: int, user_id) -> bool:
             "DELETE FROM scheduled_tasks WHERE id = ? AND user_id = ?",
             (int(task_id), str(user_id)),
         )
+        if cur.rowcount > 0:
+            conn.execute("DELETE FROM scheduled_task_runs WHERE task_id = ?", (int(task_id),))
         conn.commit()
         return cur.rowcount > 0
+
+
+def record_scheduled_task_run(
+    task_id: int,
+    output: str,
+    *,
+    status: str = "ok",
+    keep: int = 5,
+    now: int | None = None,
+) -> int:
+    """Persist one scheduled task run output and retain only the latest ``keep`` runs."""
+    ts = int(time.time()) if now is None else int(now)
+    body = (output or "").strip()[:4000]
+    with _lock:
+        conn = _connect()
+        cur = conn.execute(
+            "INSERT INTO scheduled_task_runs (task_id, ran_at, status, output) VALUES (?, ?, ?, ?)",
+            (int(task_id), ts, str(status)[:100], body),
+        )
+        conn.execute(
+            "DELETE FROM scheduled_task_runs WHERE task_id = ? AND id NOT IN ("
+            "SELECT id FROM scheduled_task_runs WHERE task_id = ? ORDER BY ran_at DESC, id DESC LIMIT ?)",
+            (int(task_id), int(task_id), max(1, int(keep))),
+        )
+        conn.commit()
+        return int(cur.lastrowid)
+
+
+def recent_scheduled_task_runs(task_id: int, limit: int = 3) -> list[dict]:
+    """Return the latest ``limit`` runs for ``task_id`` in chronological (oldest-first) order."""
+    with _lock:
+        conn = _connect()
+        rows = conn.execute(
+            "SELECT id, task_id, ran_at, status, output FROM scheduled_task_runs "
+            "WHERE task_id = ? ORDER BY ran_at DESC, id DESC LIMIT ?",
+            (int(task_id), max(1, int(limit))),
+        ).fetchall()
+    return [dict(r) for r in reversed(rows)]
 
 
 # --------------------------------------------------------------------------- #

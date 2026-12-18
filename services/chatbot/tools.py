@@ -523,20 +523,20 @@ _MANAGE_SCHEDULED_TASKS_TOOL = {
         "name": "manage_scheduled_tasks",
         "description": (
             "Kelola tugas agentic terjadwal milik pengguna: 'list' (lihat semua), "
-            "'pause' (jeda sementara), 'resume' (aktifkan lagi), 'delete' (hapus), "
-            "atau 'run_now' (jalankan tugas sekarang juga)."
+            "'history' (lihat riwayat hasil eksekusi terakhir), 'pause' (jeda sementara), "
+            "'resume' (aktifkan lagi), 'delete' (hapus), atau 'run_now' (jalankan sekarang)."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "pause", "resume", "delete", "run_now"],
+                    "enum": ["list", "history", "pause", "resume", "delete", "run_now"],
                     "description": "Aksi yang dilakukan.",
                 },
                 "task_id": {
                     "type": "integer",
-                    "description": "ID tugas (wajib untuk pause/resume/delete/run_now).",
+                    "description": "ID tugas (wajib untuk history/pause/resume/delete/run_now).",
                 },
             },
             "required": ["action"],
@@ -864,6 +864,15 @@ def _execute_tool(
         if not task:
             return f"Tugas [#{tid}] tidak ditemukan atau bukan milikmu."
 
+        if action == "history":
+            runs = store.recent_scheduled_task_runs(tid, limit=5)
+            if not runs:
+                return f"Belum ada riwayat eksekusi untuk tugas [#{tid}] {task['title']}."
+            lines = [f"Riwayat eksekusi tugas [#{tid}] {task['title']}:"]
+            for r in runs:
+                snippet = (r["output"] or "").strip()[:500]
+                lines.append(f"• {format_time(r['ran_at'], task.get('tz') or tz_name)} ({r['status']}):\n{snippet}")
+            return "\n\n".join(lines)
         if action == "pause":
             store.set_scheduled_task_enabled(tid, caller_user_id, False)
             return f"Tugas [#{tid}] {task['title']} dijeda ⏸️"

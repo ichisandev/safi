@@ -121,3 +121,52 @@ def test_scheduled_tasks_store_and_tools_end_to_end(tmp_path, monkeypatch):
         assert store.list_scheduled_tasks("u1") == []
     finally:
         store.close()
+
+
+def test_scheduler_retains_recent_runs_only_for_scheduler_jobs(tmp_path, monkeypatch):
+    from services.chatbot import brain
+
+    store.init(str(tmp_path / "sched_runs.db"))
+    try:
+        tid = store.add_scheduled_task(
+            "u1", "c1", "Harga Emas", "Cek harga emas", "every:3600", 9999999999, guild_id="g1"
+        )
+        for i in range(1, 6):
+            store.record_scheduled_task_run(tid, f"Laporan emas hari ke-{i}", keep=3, now=1000 + i * 10)
+        kept = store.recent_scheduled_task_runs(tid, limit=5)
+        assert [r["output"] for r in kept] == [
+            "Laporan emas hari ke-3",
+            "Laporan emas hari ke-4",
+            "Laporan emas hari ke-5",
+        ]
+
+        # Normal chat build_messages() does NOT inject scheduled_task_runs
+        normal_msgs = brain.build_messages(
+            channel_id="c1", guild_id="g1", user_id="u1", current_text="harga emas?"
+        )
+        assert "Laporan emas hari ke-5" not in normal_msgs[0]["content"]
+
+        # Running the scheduled job DOES inject the recent runs and records the new output
+        captured_sys = []
+
+        def _fake_chat(convo, tools=None, **kwargs):
+            captured_sys.append(convo[0]["content"])
+            return {"role": "assistant", "content": "Laporan emas hari ke-6 (naik 10rb)"}
+
+        monkeypatch.setattr(gemini, "chat_message", _fake_chat)
+        reply, _ = scheduler.run_scheduled_task(
+            store.get_scheduled_task(tid),
+            generate_fn=tools.generate_with_tools,
+        )
+        assert reply == "Laporan emas hari ke-6 (naik 10rb)"
+        assert "Riwayat hasil eksekusi tugas sebelumnya" in captured_sys[0]
+        assert "Laporan emas hari ke-5" in captured_sys[0]
+
+        hist = tools._execute_tool(
+            "manage_scheduled_tasks",
+            json.dumps({"action": "history", "task_id": tid}),
+            caller_user_id="u1",
+        )
+        assert "Laporan emas hari ke-6" in hist
+    finally:
+        store.close()

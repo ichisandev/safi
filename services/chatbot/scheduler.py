@@ -4,10 +4,13 @@ from datetime import datetime, timedelta, timezone
 import re
 from zoneinfo import ZoneInfo
 
+from memory import store
 from services.chatbot import brain, utilities
 
 MIN_INTERVAL_SECONDS = 900  # 15 minutes floor for recurring tasks
 MAX_TASKS_PER_USER = 10
+RECENT_RUNS_CONTEXT = 3
+_PER_RUN_CONTEXT_CHARS = 1200
 
 _DAY_MAP = {
     "sun": 0, "sunday": 0, "minggu": 0, "ahad": 0,
@@ -244,10 +247,13 @@ def describe_schedule(canonical_spec: str) -> str:
     return canonical_spec
 
 
-def run_scheduled_task(task: dict, *, generate_fn) -> tuple[str | None, list[dict]]:
-    """Execute one scheduled agentic task through the bot's full tool loop."""
+def run_scheduled_task(task: dict, *, generate_fn, record_run: bool = True) -> tuple[str | None, list[dict]]:
+    """Execute one scheduled agentic task through the bot's full tool loop,
+    injecting the last few run results as continuity memory and recording the new result.
+    """
     tz_name = utilities.resolve_timezone(task.get("tz") or "Asia/Jakarta") or "Asia/Jakarta"
-    now_str = datetime.now(timezone.utc).astimezone(ZoneInfo(tz_name)).strftime("%Y-%m-%d %H:%M %Z")
+    tz_obj = ZoneInfo(tz_name)
+    now_str = datetime.now(timezone.utc).astimezone(tz_obj).strftime("%Y-%m-%d %H:%M %Z")
 
     guild_id = task.get("guild_id")
     user_id = task.get("user_id")
@@ -257,6 +263,23 @@ def run_scheduled_task(task: dict, *, generate_fn) -> tuple[str | None, list[dic
     mem_block = brain._recall_block(user_id, task.get("instruction", ""), guild_id=guild_id)
     if mem_block:
         sys_parts.append(f"### Yang kamu ingat\n{mem_block}")
+
+    prev_runs = store.recent_scheduled_task_runs(task["id"], limit=RECENT_RUNS_CONTEXT)
+    if prev_runs:
+        run_lines = []
+        for r in prev_runs:
+            ts_str = datetime.fromtimestamp(int(r["ran_at"]), tz_obj).strftime("%Y-%m-%d %H:%M")
+            body = (r.get("output") or "").strip()
+            if len(body) > _PER_RUN_CONTEXT_CHARS:
+                body = body[:_PER_RUN_CONTEXT_CHARS] + "…"
+            run_lines.append(f"[{ts_str}] ({r.get('status', 'ok')})\n{body}")
+        sys_parts.append(
+            "### Riwayat hasil eksekusi tugas sebelumnya\n"
+            "Gunakan riwayat ini untuk menghindari pengulangan info yang sudah dilaporkan "
+            "dan menyoroti perubahan/update terbaru sejak eksekusi terakhir:\n\n"
+            + "\n\n---\n\n".join(run_lines)
+        )
+
     sys_parts.append(
         "### Mode Tugas Terjadwal Otomatis\n"
         f"Waktu saat ini: {now_str} ({tz_name}).\n"
@@ -284,4 +307,6 @@ def run_scheduled_task(task: dict, *, generate_fn) -> tuple[str | None, list[dic
         pending_actions=pending_actions,
         allow_schedule=False,
     )
+    if record_run and reply and reply.strip():
+        store.record_scheduled_task_run(task["id"], reply, status="ok")
     return reply, pending_actions
