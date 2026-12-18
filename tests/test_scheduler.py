@@ -217,3 +217,55 @@ def test_scheduled_tasks_channel_privacy_scoping(tmp_path):
         assert f"[#{gen_tid}]" in dm_list
     finally:
         store.close()
+
+
+def test_admin_can_stop_other_users_channel_task(tmp_path):
+    store.init(str(tmp_path / "sched_admin.db"))
+    try:
+        spam_tid = store.add_scheduled_task(
+            "u_spammer", "c_group", "Spam Task", "Spam terus", "every:900", 9999999999, guild_id="g1"
+        )
+        denied = tools._execute_tool(
+            "manage_scheduled_tasks",
+            json.dumps({"action": "pause", "task_id": spam_tid}),
+            guild_id="g1",
+            caller_user_id="u_other",
+            channel_id="c_group",
+            is_admin=False,
+        )
+        assert "tidak ditemukan" in denied
+        assert store.get_scheduled_task(spam_tid)["enabled"] == 1
+
+        listed = tools._execute_tool(
+            "manage_scheduled_tasks",
+            json.dumps({"action": "list"}),
+            guild_id="g1",
+            caller_user_id="u_admin",
+            channel_id="c_group",
+            is_admin=True,
+        )
+        assert "Spam Task" in listed
+
+        paused = tools._execute_tool(
+            "manage_scheduled_tasks",
+            json.dumps({"action": "pause", "task_id": spam_tid}),
+            guild_id="g1",
+            caller_user_id="u_admin",
+            channel_id="c_group",
+            is_admin=True,
+        )
+        assert "dijeda" in paused
+        assert store.get_scheduled_task(spam_tid)["enabled"] == 0
+
+        deleted = tools._execute_tool(
+            "manage_scheduled_tasks",
+            json.dumps({"action": "delete", "task_id": spam_tid}),
+            guild_id="g1",
+            caller_user_id="u_admin",
+            channel_id="c_group",
+            is_admin=True,
+        )
+        assert "dihapus" in deleted
+        assert store.get_scheduled_task(spam_tid) is None
+    finally:
+        store.close()

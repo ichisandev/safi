@@ -1534,7 +1534,18 @@ def set_scheduled_task_enabled(
 ) -> bool:
     with _lock:
         conn = _connect()
-        if enabled and next_run_at is not None:
+        if user_id is None:
+            if enabled and next_run_at is not None:
+                cur = conn.execute(
+                    "UPDATE scheduled_tasks SET enabled = 1, next_run_at = ? WHERE id = ?",
+                    (int(next_run_at), int(task_id)),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE scheduled_tasks SET enabled = ? WHERE id = ?",
+                    (1 if enabled else 0, int(task_id)),
+                )
+        elif enabled and next_run_at is not None:
             cur = conn.execute(
                 "UPDATE scheduled_tasks SET enabled = 1, next_run_at = ? WHERE id = ? AND user_id = ?",
                 (int(next_run_at), int(task_id), str(user_id)),
@@ -1551,10 +1562,13 @@ def set_scheduled_task_enabled(
 def delete_scheduled_task(task_id: int, user_id) -> bool:
     with _lock:
         conn = _connect()
-        cur = conn.execute(
-            "DELETE FROM scheduled_tasks WHERE id = ? AND user_id = ?",
-            (int(task_id), str(user_id)),
-        )
+        if user_id is None:
+            cur = conn.execute("DELETE FROM scheduled_tasks WHERE id = ?", (int(task_id),))
+        else:
+            cur = conn.execute(
+                "DELETE FROM scheduled_tasks WHERE id = ? AND user_id = ?",
+                (int(task_id), str(user_id)),
+            )
         if cur.rowcount > 0:
             conn.execute("DELETE FROM scheduled_task_runs WHERE task_id = ?", (int(task_id),))
         conn.commit()

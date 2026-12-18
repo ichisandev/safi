@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from utils import metrics
+from utils import config, metrics
 from utils.logger import logger
 from memory import store
 from services.embed_component import generate_image
@@ -27,7 +27,7 @@ def format_time(ts, tz_name: str = "Asia/Jakarta") -> str:
 
 
 #: Max tool rounds before forcing a plain reply — caps fetches per turn.
-_MAX_TOOL_ROUNDS = 2
+_MAX_TOOL_ROUNDS = 4
 
 _FETCH_TOOL = {
     "type": "function",
@@ -577,6 +577,7 @@ def _execute_tool(
     author=None,
     pending_actions=None,
     fetch_image_b64=None,
+    is_admin: bool = False,
 ) -> str:
     """Dispatch one LLM tool call and return its string result."""
     metrics.record_tool(name)
@@ -843,11 +844,15 @@ def _execute_tool(
         # In group chats (guild_id is not None), strictly scope to this chat so private DM
         # tasks or tasks from other groups are never leaked.
         scope_channel = channel_id if (guild_id is not None and channel_id is not None) else None
+        admin_override = bool(
+            is_admin or str(caller_user_id) in {str(i) for i in config.ADMIN_IDS}
+        ) and (scope_channel is not None)
+        owner_filter = None if admin_override else caller_user_id
         if action == "list":
-            tasks = store.list_scheduled_tasks(caller_user_id, channel_id=scope_channel)
+            tasks = store.list_scheduled_tasks(owner_filter, channel_id=scope_channel)
             if not tasks:
                 return (
-                    "Kamu belum punya tugas agentic terjadwal di chat ini."
+                    "Belum ada tugas agentic terjadwal di chat ini."
                     if scope_channel is not None
                     else "Kamu belum punya tugas agentic terjadwal."
                 )
@@ -856,8 +861,9 @@ def _execute_tool(
                 badge = "🟢 aktif" if t["enabled"] else "⏸️ nonaktif"
                 desc = scheduler.describe_schedule(t["schedule_spec"])
                 nxt = format_time(t["next_run_at"], t.get("tz") or tz_name) if t.get("next_run_at") else "selesai"
+                owner_tag = f", oleh user:{t['user_id']}" if admin_override and str(t["user_id"]) != str(caller_user_id) else ""
                 lines.append(
-                    f"• [#{t['id']}] {t['title']} ({badge}, {desc}, jalan {t['run_count']}x, berikutnya: {nxt})"
+                    f"• [#{t['id']}] {t['title']} ({badge}, {desc}, jalan {t['run_count']}x{owner_tag}, berikutnya: {nxt})"
                 )
             return "\n".join(lines)
 
@@ -867,7 +873,7 @@ def _execute_tool(
         except (TypeError, ValueError):
             return f"Berikan `task_id` yang valid untuk aksi '{action}'."
 
-        task = store.get_scheduled_task(tid, caller_user_id, channel_id=scope_channel)
+        task = store.get_scheduled_task(tid, owner_filter, channel_id=scope_channel)
         if not task:
             return f"Tugas [#{tid}] tidak ditemukan di chat ini atau bukan milikmu."
 
@@ -881,16 +887,16 @@ def _execute_tool(
                 lines.append(f"• {format_time(r['ran_at'], task.get('tz') or tz_name)} ({r['status']}):\n{snippet}")
             return "\n\n".join(lines)
         if action == "pause":
-            store.set_scheduled_task_enabled(tid, caller_user_id, False)
+            store.set_scheduled_task_enabled(tid, owner_filter, False)
             return f"Tugas [#{tid}] {task['title']} dijeda ⏸️"
         if action == "resume":
             nxt = scheduler.compute_next_run(task["schedule_spec"], task.get("tz") or tz_name)
             if nxt is None:
                 return f"Tugas [#{tid}] bersifat sekali jalan dan sudah selesai; buat jadwal baru jika ingin dijalankan lagi."
-            store.set_scheduled_task_enabled(tid, caller_user_id, True, next_run_at=nxt)
+            store.set_scheduled_task_enabled(tid, owner_filter, True, next_run_at=nxt)
             return f"Tugas [#{tid}] {task['title']} diaktifkan lagi ▶️ (berikutnya: {format_time(nxt, task.get('tz') or tz_name)})."
         if action == "delete":
-            store.delete_scheduled_task(tid, caller_user_id)
+            store.delete_scheduled_task(tid, owner_filter)
             return f"Tugas [#{tid}] {task['title']} dihapus 🗑️"
         if action == "run_now":
             reply, actions = scheduler.run_scheduled_task(task, generate_fn=generate_with_tools)
@@ -1007,6 +1013,7 @@ def generate_with_tools(
     pending_actions=None,
     fetch_image_b64=None,
     allow_schedule: bool = True,
+    is_admin: bool = False,
 ):
     """Run a bounded tool-use loop so the model can call tools before replying.
     Returns reply text or None.
@@ -1065,6 +1072,7 @@ def generate_with_tools(
                 author=author,
                 pending_actions=local_action_lists[idx] if pending_actions is not None else None,
                 fetch_image_b64=fetch_image_b64,
+                is_admin=is_admin,
             )
 
         pool = ThreadPoolExecutor(max_workers=min(_MAX_PARALLEL_TOOLS, len(tool_calls)))

@@ -470,13 +470,16 @@ async def tasks(update, context):
     args = context.args or []
     sub = args[0].lower() if args else "list"
     tz_name = store.get_timezone(uid)
+    in_group = _scope(update) is not None
+    is_adm = in_group and await _is_admin(update, context)
+    owner = None if is_adm else uid
+    scope_chan = str(update.effective_chat.id) if in_group else None
 
     if sub == "list":
-        scope_chan = str(update.effective_chat.id) if _scope(update) is not None else None
-        items = store.list_scheduled_tasks(uid, channel_id=scope_chan)
+        items = store.list_scheduled_tasks(owner, channel_id=scope_chan)
         if not items:
             await update.message.reply_text(
-                "Kamu belum punya tugas agentic terjadwal di grup ini."
+                "Belum ada tugas agentic terjadwal di grup ini."
                 if scope_chan is not None
                 else "Kamu belum punya tugas agentic terjadwal."
             )
@@ -486,8 +489,9 @@ async def tasks(update, context):
             badge = "🟢 aktif" if t["enabled"] else "⏸️ nonaktif"
             desc = scheduler.describe_schedule(t["schedule_spec"])
             nxt = format_time(t["next_run_at"], t.get("tz") or tz_name) if t.get("next_run_at") else "selesai"
-            lines.append(f"• [#{t['id']}] {t['title']} ({badge}, {desc}, jalan {t['run_count']}x, berikutnya: {nxt})")
-        await update.message.reply_text(("🤖 Tugas terjadwalmu:\n" + "\n".join(lines))[:4000])
+            owner_tag = f", oleh user:{t['user_id']}" if is_adm and str(t["user_id"]) != uid else ""
+            lines.append(f"• [#{t['id']}] {t['title']} ({badge}, {desc}, jalan {t['run_count']}x{owner_tag}, berikutnya: {nxt})")
+        await update.message.reply_text(("🤖 Tugas terjadwal:\n" + "\n".join(lines))[:4000])
         return
 
     if len(args) < 2 or not args[1].isdigit():
@@ -496,10 +500,11 @@ async def tasks(update, context):
     tid = int(args[1])
 
     if sub == "pause":
-        ok = store.set_scheduled_task_enabled(tid, uid, False)
+        t = store.get_scheduled_task(tid, owner, channel_id=scope_chan)
+        ok = bool(t) and store.set_scheduled_task_enabled(tid, owner, False)
         await update.message.reply_text(f"Tugas [#{tid}] dijeda ⏸️" if ok else f"Tugas [#{tid}] tidak ditemukan.")
     elif sub == "resume":
-        t = store.get_scheduled_task(tid, uid)
+        t = store.get_scheduled_task(tid, owner, channel_id=scope_chan)
         if not t:
             await update.message.reply_text(f"Tugas [#{tid}] tidak ditemukan.")
             return
@@ -507,13 +512,14 @@ async def tasks(update, context):
         if nxt is None:
             await update.message.reply_text(f"Tugas [#{tid}] bersifat sekali jalan dan sudah selesai.")
             return
-        store.set_scheduled_task_enabled(tid, uid, True, next_run_at=nxt)
+        store.set_scheduled_task_enabled(tid, owner, True, next_run_at=nxt)
         await update.message.reply_text(f"Tugas [#{tid}] diaktifkan lagi ▶️ (berikutnya: {format_time(nxt, t.get('tz') or tz_name)}).")
     elif sub == "delete":
-        ok = store.delete_scheduled_task(tid, uid)
+        t = store.get_scheduled_task(tid, owner, channel_id=scope_chan)
+        ok = bool(t) and store.delete_scheduled_task(tid, owner)
         await update.message.reply_text(f"Tugas [#{tid}] dihapus 🗑️" if ok else f"Tugas [#{tid}] tidak ditemukan.")
     elif sub == "run":
-        t = store.get_scheduled_task(tid, uid)
+        t = store.get_scheduled_task(tid, owner, channel_id=scope_chan)
         if not t:
             await update.message.reply_text(f"Tugas [#{tid}] tidak ditemukan.")
             return

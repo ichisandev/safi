@@ -314,6 +314,14 @@ async def main(update, context):
         )
         return fut.result(timeout=15)
 
+    caller_is_admin = str(user_id) in {str(i) for i in config.ADMIN_IDS}
+    if not caller_is_admin and guild_id is not None:
+        try:
+            member = await context.bot.get_chat_member(message.chat.id, message.from_user.id)
+            caller_is_admin = getattr(member, "status", "") in ("administrator", "creator")
+        except Exception:  # noqa: BLE001
+            caller_is_admin = False
+
     status_task = asyncio.create_task(_run_status(message, context, steps, status))
     try:
         result = await asyncio.to_thread(
@@ -323,6 +331,7 @@ async def main(update, context):
             on_delta=on_delta,
             pending_actions=pending_actions,
             fetch_image_b64=fetch_image_b64,
+            is_admin=caller_is_admin,
         )
     finally:
         steps.put_nowait(None)
