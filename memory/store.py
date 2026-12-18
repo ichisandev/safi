@@ -1437,12 +1437,24 @@ def count_active_scheduled_tasks(user_id) -> int:
     return int(row[0]) if row else 0
 
 
-def list_scheduled_tasks(user_id=None, *, include_disabled: bool = True) -> list[dict]:
+def list_scheduled_tasks(
+    user_id=None,
+    *,
+    include_disabled: bool = True,
+    channel_id=None,
+    guild_id=_UNSET,
+) -> list[dict]:
     clauses = []
     params = []
     if user_id is not None:
         clauses.append("user_id = ?")
         params.append(str(user_id))
+    if channel_id is not None:
+        clauses.append("channel_id = ?")
+        params.append(str(channel_id))
+    if guild_id is not _UNSET:
+        clauses.append("guild_id IS ?")
+        params.append(_s(guild_id))
     if not include_disabled:
         clauses.append("enabled = 1")
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
@@ -1455,16 +1467,21 @@ def list_scheduled_tasks(user_id=None, *, include_disabled: bool = True) -> list
     return [dict(r) for r in rows]
 
 
-def get_scheduled_task(task_id: int, user_id=None) -> dict | None:
+def get_scheduled_task(task_id: int, user_id=None, *, channel_id=None) -> dict | None:
+    clauses = ["id = ?"]
+    params: list = [int(task_id)]
+    if user_id is not None:
+        clauses.append("user_id = ?")
+        params.append(str(user_id))
+    if channel_id is not None:
+        clauses.append("channel_id = ?")
+        params.append(str(channel_id))
     with _lock:
         conn = _connect()
-        if user_id is None:
-            row = conn.execute("SELECT * FROM scheduled_tasks WHERE id = ?", (int(task_id),)).fetchone()
-        else:
-            row = conn.execute(
-                "SELECT * FROM scheduled_tasks WHERE id = ? AND user_id = ?",
-                (int(task_id), str(user_id)),
-            ).fetchone()
+        row = conn.execute(
+            "SELECT * FROM scheduled_tasks WHERE " + " AND ".join(clauses),
+            params,
+        ).fetchone()
     return dict(row) if row else None
 
 

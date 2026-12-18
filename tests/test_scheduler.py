@@ -170,3 +170,50 @@ def test_scheduler_retains_recent_runs_only_for_scheduler_jobs(tmp_path, monkeyp
         assert "Laporan emas hari ke-6" in hist
     finally:
         store.close()
+
+
+def test_scheduled_tasks_channel_privacy_scoping(tmp_path):
+    store.init(str(tmp_path / "sched_scope.db"))
+    try:
+        dm_tid = store.add_scheduled_task(
+            "u1", "dm1", "Rahasia DM", "Cek saldo pribadi", "every:3600", 9999999999, guild_id=None
+        )
+        ops_tid = store.add_scheduled_task(
+            "u1", "c_ops", "Alert Ops", "Cek server", "every:3600", 9999999999, guild_id="g1"
+        )
+        gen_tid = store.add_scheduled_task(
+            "u1", "c_general", "Berita Umum", "Cek berita", "every:3600", 9999999999, guild_id="g1"
+        )
+
+        gen_list = tools._execute_tool(
+            "manage_scheduled_tasks",
+            json.dumps({"action": "list"}),
+            guild_id="g1",
+            caller_user_id="u1",
+            channel_id="c_general",
+        )
+        assert "Berita Umum" in gen_list
+        assert "Rahasia DM" not in gen_list
+        assert "Alert Ops" not in gen_list
+
+        denied = tools._execute_tool(
+            "manage_scheduled_tasks",
+            json.dumps({"action": "history", "task_id": dm_tid}),
+            guild_id="g1",
+            caller_user_id="u1",
+            channel_id="c_general",
+        )
+        assert "tidak ditemukan" in denied
+
+        dm_list = tools._execute_tool(
+            "manage_scheduled_tasks",
+            json.dumps({"action": "list"}),
+            guild_id=None,
+            caller_user_id="u1",
+            channel_id="dm1",
+        )
+        assert f"[#{dm_tid}]" in dm_list
+        assert f"[#{ops_tid}]" in dm_list
+        assert f"[#{gen_tid}]" in dm_list
+    finally:
+        store.close()

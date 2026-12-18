@@ -472,9 +472,14 @@ async def tasks(update, context):
     tz_name = store.get_timezone(uid)
 
     if sub == "list":
-        items = store.list_scheduled_tasks(uid)
+        scope_chan = str(update.effective_chat.id) if _scope(update) is not None else None
+        items = store.list_scheduled_tasks(uid, channel_id=scope_chan)
         if not items:
-            await update.message.reply_text("Kamu belum punya tugas agentic terjadwal.")
+            await update.message.reply_text(
+                "Kamu belum punya tugas agentic terjadwal di grup ini."
+                if scope_chan is not None
+                else "Kamu belum punya tugas agentic terjadwal."
+            )
             return
         lines = []
         for t in items:
