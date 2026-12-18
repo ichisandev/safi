@@ -14,7 +14,7 @@ from telegram.constants import ChatType
 from memory import store
 from utils import config, metrics
 from utils.logger import logger
-from services.chatbot import brain, embeddings, tools, utilities, websearch
+from services.chatbot import brain, chatbot, embeddings, scheduler, tools, utilities, websearch
 from services.chatbot.tools import format_time
 
 
@@ -412,3 +412,107 @@ async def deliver_schedules(context):
         except Exception as exc:  # noqa: BLE001
             logger.warning("Birthday wish for %s failed: %s", bd["user_id"], exc)
         store.mark_birthday_wished(bd["guild_id"], bd["user_id"], now_local.year)
+
+    for t in store.due_scheduled_tasks():
+        await _deliver_scheduled_task(context, t, advance_schedule=True)
+
+
+async def _deliver_scheduled_task(context, t: dict, *, advance_schedule: bool = True) -> bool:
+    """Execute and deliver one scheduled agentic task to its Telegram chat."""
+    status = "ok"
+    chat_id = int(t["channel_id"])
+    try:
+        reply, actions = await asyncio.to_thread(
+            scheduler.run_scheduled_task, t, generate_fn=tools.generate_with_tools
+        )
+        header = f"🤖 Tugas Terjadwal [#{t['id']}] — {t['title']}"
+        if reply:
+            for part in chatbot.chunk_text(f"{header}\n{reply}"):
+                await context.bot.send_message(chat_id=chat_id, text=part)
+            store.store_message(t["channel_id"], "assistant", reply, guild_id=t.get("guild_id"))
+        elif actions:
+            await context.bot.send_message(chat_id=chat_id, text=header)
+        else:
+            status = "empty"
+            await context.bot.send_message(chat_id=chat_id, text=f"{header}\n(Tidak ada output.)")
+
+        for act in actions:
+            kind = act.get("type")
+            if kind == "poll":
+                await context.bot.send_poll(
+                    chat_id=chat_id,
+                    question=act["question"],
+                    options=act["options"],
+                    is_anonymous=False,
+                )
+            elif kind == "image" and act.get("bytes"):
+                cap = (act.get("caption") or f"🤖 {t['title']}")[:1024]
+                with io.BytesIO(act["bytes"]) as buf:
+                    await context.bot.send_photo(chat_id=chat_id, photo=buf, caption=cap)
+            elif kind == "file" and act.get("bytes"):
+                fname = act.get("filename") or "output.txt"
+                buf = io.BytesIO(act["bytes"])
+                buf.name = fname
+                await context.bot.send_document(chat_id=chat_id, document=buf, caption=f"📄 {fname}")
+    except Exception as exc:  # noqa: BLE001
+        status = f"error: {exc}"
+        logger.warning("Scheduled task %s failed: %s", t["id"], exc)
+
+    if advance_schedule:
+        nxt = scheduler.compute_next_run(t["schedule_spec"], t.get("tz") or "Asia/Jakarta")
+        store.mark_scheduled_task_ran(t["id"], next_run_at=nxt, status=status)
+    return status == "ok"
+
+
+async def tasks(update, context):
+    """Telegram /tasks command: list | pause <id> | resume <id> | delete <id> | run <id>."""
+    uid = str(update.effective_user.id)
+    args = context.args or []
+    sub = args[0].lower() if args else "list"
+    tz_name = store.get_timezone(uid)
+
+    if sub == "list":
+        items = store.list_scheduled_tasks(uid)
+        if not items:
+            await update.message.reply_text("Kamu belum punya tugas agentic terjadwal.")
+            return
+        lines = []
+        for t in items:
+            badge = "🟢 aktif" if t["enabled"] else "⏸️ nonaktif"
+            desc = scheduler.describe_schedule(t["schedule_spec"])
+            nxt = format_time(t["next_run_at"], t.get("tz") or tz_name) if t.get("next_run_at") else "selesai"
+            lines.append(f"• [#{t['id']}] {t['title']} ({badge}, {desc}, jalan {t['run_count']}x, berikutnya: {nxt})")
+        await update.message.reply_text(("🤖 Tugas terjadwalmu:\n" + "\n".join(lines))[:4000])
+        return
+
+    if len(args) < 2 or not args[1].isdigit():
+        await update.message.reply_text("Pakai: /tasks list | pause <id> | resume <id> | delete <id> | run <id>")
+        return
+    tid = int(args[1])
+
+    if sub == "pause":
+        ok = store.set_scheduled_task_enabled(tid, uid, False)
+        await update.message.reply_text(f"Tugas [#{tid}] dijeda ⏸️" if ok else f"Tugas [#{tid}] tidak ditemukan.")
+    elif sub == "resume":
+        t = store.get_scheduled_task(tid, uid)
+        if not t:
+            await update.message.reply_text(f"Tugas [#{tid}] tidak ditemukan.")
+            return
+        nxt = scheduler.compute_next_run(t["schedule_spec"], t.get("tz") or tz_name)
+        if nxt is None:
+            await update.message.reply_text(f"Tugas [#{tid}] bersifat sekali jalan dan sudah selesai.")
+            return
+        store.set_scheduled_task_enabled(tid, uid, True, next_run_at=nxt)
+        await update.message.reply_text(f"Tugas [#{tid}] diaktifkan lagi ▶️ (berikutnya: {format_time(nxt, t.get('tz') or tz_name)}).")
+    elif sub == "delete":
+        ok = store.delete_scheduled_task(tid, uid)
+        await update.message.reply_text(f"Tugas [#{tid}] dihapus 🗑️" if ok else f"Tugas [#{tid}] tidak ditemukan.")
+    elif sub == "run":
+        t = store.get_scheduled_task(tid, uid)
+        if not t:
+            await update.message.reply_text(f"Tugas [#{tid}] tidak ditemukan.")
+            return
+        await update.message.reply_text(f"Menjalankan tugas [#{tid}] {t['title']}… 🚀")
+        await _deliver_scheduled_task(context, t, advance_schedule=False)
+    else:
+        await update.message.reply_text("Pakai: /tasks list | pause <id> | resume <id> | delete <id> | run <id>")

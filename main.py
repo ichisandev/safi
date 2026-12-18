@@ -44,7 +44,7 @@ def main():
     app = ApplicationBuilder().token(BOT_TOKEN).post_shutdown(_on_shutdown).build()
     for name in (
         "persona", "remember", "forget", "memory", "reminders", "cancel_reminder",
-        "tldr", "channel", "nickname", "briefing", "birthday", "lore", "feedback", "stats",
+        "tldr", "channel", "nickname", "briefing", "birthday", "lore", "feedback", "stats", "tasks",
     ):
         app.add_handler(CommandHandler(name, getattr(memory_cmds, name)))
     app.add_handler(CommandHandler("timezone", memory_cmds.timezone_cmd))

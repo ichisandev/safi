@@ -190,4 +190,6 @@ def testgenerate_with_tools_advertises_all_tools(monkeypatch):
         "deep_research",
         "run_python_sandbox",
         "export_file",
+        "schedule_task",
+        "manage_scheduled_tasks",
     ]]

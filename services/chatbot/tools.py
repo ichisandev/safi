@@ -14,7 +14,7 @@ from utils import metrics
 from utils.logger import logger
 from memory import store
 from services.embed_component import generate_image
-from . import brain, content_fetcher, gemini, power_tools, urlreader, utilities, websearch
+from . import brain, content_fetcher, gemini, power_tools, scheduler, urlreader, utilities, websearch
 
 
 def format_time(ts, tz_name: str = "Asia/Jakarta") -> str:
@@ -171,9 +171,12 @@ _REMINDER_TOOL = {
     "function": {
         "name": "set_reminder",
         "description": (
-            "Jadwalkan pengingat untuk pengguna di chat ini. Gunakan `delay_minutes` "
-            "untuk durasi relatif ATAU `when` untuk waktu spesifik (mis. 'besok jam 8 pagi', "
-            "'2026-12-05 09:00'). Opsional `recurrence` ('daily'/'weekly')."
+            "Pengingat SEDERHANA (teks statis) untuk pengguna di chat ini — hanya mengirim "
+            "pesan teks pengingat biasa pada waktu tertentu (mis. 'minum obat', 'meeting jam 3'). "
+            "JANGAN pakai ini jika pengguna meminta bot melakukan riset, cek web, analisis, "
+            "atau menjalankan tool otomatis di masa depan (pakai `schedule_task` untuk itu). "
+            "Gunakan `delay_minutes` untuk durasi relatif ATAU `when` untuk waktu spesifik "
+            "(mis. 'besok jam 8 pagi', '2026-12-05 09:00'). Opsional `recurrence` ('daily'/'weekly')."
         ),
         "parameters": {
             "type": "object",
@@ -473,6 +476,75 @@ _EXPORT_FILE_TOOL = {
 }
 
 
+_SCHEDULE_TASK_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "schedule_task",
+        "description": (
+            "Jadwalkan TUGAS AGENTIC otomatis: bot akan bangun sesuai jadwal dan MENJALANKAN "
+            "instruksi secara mandiri menggunakan seluruh tool-nya (web_search, deep_research, "
+            "fetch_url, analyze_youtube, run_python_sandbox, export_file, generate_image, dll.) "
+            "lalu mengirim hasilnya ke chat ini. Untuk pengingat teks biasa tanpa eksekusi "
+            "tool, gunakan `set_reminder`."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "description": "Judul singkat tugas (mis. 'Ringkasan berita AI pagi').",
+                },
+                "instruction": {
+                    "type": "string",
+                    "description": "Instruksi lengkap yang akan dijalankan bot secara otonom saat jadwal tiba.",
+                },
+                "schedule": {
+                    "type": "string",
+                    "description": (
+                        "Jadwal dalam zona waktu pengguna. Mendukung: 'daily 08:00', 'weekdays 09:00', "
+                        "'weekends 10:00', 'weekly mon 10:00', 'monthly 1 09:00', 'every 6h', "
+                        "'every 30m' (min 15m), cron 5-field ('0 8 * * 1-5'), atau sekali jalan "
+                        "('in 2 hours', 'besok jam 09:00', '2026-12-20 08:00')."
+                    ),
+                },
+                "max_runs": {
+                    "type": "integer",
+                    "description": "Batas jumlah eksekusi opsional (mis. 5 kali lalu berhenti otomatis).",
+                },
+            },
+            "required": ["title", "instruction", "schedule"],
+        },
+    },
+}
+
+_MANAGE_SCHEDULED_TASKS_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "manage_scheduled_tasks",
+        "description": (
+            "Kelola tugas agentic terjadwal milik pengguna: 'list' (lihat semua), "
+            "'pause' (jeda sementara), 'resume' (aktifkan lagi), 'delete' (hapus), "
+            "atau 'run_now' (jalankan tugas sekarang juga)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "pause", "resume", "delete", "run_now"],
+                    "description": "Aksi yang dilakukan.",
+                },
+                "task_id": {
+                    "type": "integer",
+                    "description": "ID tugas (wajib untuk pause/resume/delete/run_now).",
+                },
+            },
+            "required": ["action"],
+        },
+    },
+}
+
+
 _ALL_TOOLS = [
     _FETCH_TOOL,
     _RECALL_TOOL,
@@ -490,6 +562,8 @@ _ALL_TOOLS = [
     _DEEP_RESEARCH_TOOL,
     _PYTHON_SANDBOX_TOOL,
     _EXPORT_FILE_TOOL,
+    _SCHEDULE_TASK_TOOL,
+    _MANAGE_SCHEDULED_TASKS_TOOL,
 ]
 
 
@@ -723,6 +797,92 @@ def _execute_tool(
             pending_actions.append(action)
         return msg
 
+    if name == "schedule_task":
+        if caller_user_id is None or channel_id is None:
+            return "Tugas terjadwal tidak bisa dibuat tanpa konteks user/chat."
+        title = (args.get("title") or "").strip()[:120]
+        instruction = (args.get("instruction") or "").strip()[:2000]
+        sched_raw = (args.get("schedule") or "").strip()
+        if not title or not instruction or not sched_raw:
+            return "Judul, instruksi, dan jadwal tidak boleh kosong."
+        if store.count_active_scheduled_tasks(caller_user_id) >= scheduler.MAX_TASKS_PER_USER:
+            return f"Maksimal {scheduler.MAX_TASKS_PER_USER} tugas terjadwal aktif per pengguna. Hapus/jeda dulu yang lama."
+        tz_name = store.get_timezone(caller_user_id)
+        try:
+            canon_spec, next_ts = scheduler.parse_schedule(sched_raw, tz_name=tz_name)
+        except ValueError as exc:
+            return str(exc)
+        max_runs = args.get("max_runs")
+        if max_runs is not None:
+            try:
+                max_runs = max(1, int(max_runs))
+            except (TypeError, ValueError):
+                max_runs = None
+        tid = store.add_scheduled_task(
+            caller_user_id,
+            channel_id,
+            title,
+            instruction,
+            canon_spec,
+            next_ts,
+            guild_id=guild_id,
+            tz=tz_name,
+            max_runs=max_runs,
+        )
+        desc = scheduler.describe_schedule(canon_spec)
+        return (
+            f"Tugas terjadwal [#{tid}] {title} disimpan ({desc}, zona {tz_name}). "
+            f"Eksekusi berikutnya: {format_time(next_ts, tz_name)}."
+        )
+
+    if name == "manage_scheduled_tasks":
+        if caller_user_id is None:
+            return "Tidak ada konteks pengguna."
+        action = (args.get("action") or "list").strip().lower()
+        tz_name = store.get_timezone(caller_user_id)
+        if action == "list":
+            tasks = store.list_scheduled_tasks(caller_user_id)
+            if not tasks:
+                return "Kamu belum punya tugas agentic terjadwal."
+            lines = []
+            for t in tasks:
+                badge = "🟢 aktif" if t["enabled"] else "⏸️ nonaktif"
+                desc = scheduler.describe_schedule(t["schedule_spec"])
+                nxt = format_time(t["next_run_at"], t.get("tz") or tz_name) if t.get("next_run_at") else "selesai"
+                lines.append(
+                    f"• [#{t['id']}] {t['title']} ({badge}, {desc}, jalan {t['run_count']}x, berikutnya: {nxt})"
+                )
+            return "\n".join(lines)
+
+        tid_raw = args.get("task_id")
+        try:
+            tid = int(tid_raw)
+        except (TypeError, ValueError):
+            return f"Berikan `task_id` yang valid untuk aksi '{action}'."
+
+        task = store.get_scheduled_task(tid, caller_user_id)
+        if not task:
+            return f"Tugas [#{tid}] tidak ditemukan atau bukan milikmu."
+
+        if action == "pause":
+            store.set_scheduled_task_enabled(tid, caller_user_id, False)
+            return f"Tugas [#{tid}] {task['title']} dijeda ⏸️"
+        if action == "resume":
+            nxt = scheduler.compute_next_run(task["schedule_spec"], task.get("tz") or tz_name)
+            if nxt is None:
+                return f"Tugas [#{tid}] bersifat sekali jalan dan sudah selesai; buat jadwal baru jika ingin dijalankan lagi."
+            store.set_scheduled_task_enabled(tid, caller_user_id, True, next_run_at=nxt)
+            return f"Tugas [#{tid}] {task['title']} diaktifkan lagi ▶️ (berikutnya: {format_time(nxt, task.get('tz') or tz_name)})."
+        if action == "delete":
+            store.delete_scheduled_task(tid, caller_user_id)
+            return f"Tugas [#{tid}] {task['title']} dihapus 🗑️"
+        if action == "run_now":
+            reply, actions = scheduler.run_scheduled_task(task, generate_fn=generate_with_tools)
+            if pending_actions is not None and actions:
+                pending_actions.extend(actions)
+            return reply or f"Tugas [#{tid}] selesai dijalankan tanpa teks output."
+        return f"Aksi tidak dikenal: {action}"
+
     return f"Tool tidak dikenal: {name}"
 
 
@@ -782,6 +942,10 @@ def describe_tool_call(call) -> str:
         line = "🐍 Menjalankan skrip Python…"
     elif name == "export_file":
         line = f"📄 Membuat file: {args.get('filename', 'output.txt')}"
+    elif name == "schedule_task":
+        line = f"🗓️ Menjadwalkan tugas: {args.get('title', '')}"
+    elif name == "manage_scheduled_tasks":
+        line = f"🗓️ Mengelola tugas terjadwal ({args.get('action', 'list')})"
     else:
         line = f"🔧 {name}"
     return _short(line, _STATUS_ARG_CHARS + 20)
@@ -826,6 +990,7 @@ def generate_with_tools(
     on_delta=None,
     pending_actions=None,
     fetch_image_b64=None,
+    allow_schedule: bool = True,
 ):
     """Run a bounded tool-use loop so the model can call tools before replying.
     Returns reply text or None.
@@ -835,6 +1000,14 @@ def generate_with_tools(
     Multiple tool calls in a single round execute concurrently while preserving
     response ordering.
     """
+    active_tools = (
+        _ALL_TOOLS
+        if allow_schedule
+        else [
+            t for t in _ALL_TOOLS
+            if (t.get("function") or {}).get("name") not in ("schedule_task", "manage_scheduled_tasks")
+        ]
+    )
     use_stream = (
         on_delta is not None
         and gemini.STREAM_ENABLED
@@ -845,7 +1018,7 @@ def generate_with_tools(
     )
     convo = list(messages)
     for round_no in range(_MAX_TOOL_ROUNDS + 1):
-        tools = _ALL_TOOLS if round_no < _MAX_TOOL_ROUNDS else None
+        tools = active_tools if round_no < _MAX_TOOL_ROUNDS else None
         if use_stream:
             msg = gemini.chat_stream(convo, tools=tools, on_delta=on_delta)
         else:

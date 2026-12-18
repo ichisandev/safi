@@ -169,6 +169,25 @@ CREATE TABLE IF NOT EXISTS images (
 );
 CREATE INDEX IF NOT EXISTS idx_images_channel_ts ON images(channel_id, ts);
 
+CREATE TABLE IF NOT EXISTS scheduled_tasks (
+    id            INTEGER PRIMARY KEY,
+    user_id       TEXT NOT NULL,
+    guild_id      TEXT,
+    channel_id    TEXT NOT NULL,
+    title         TEXT NOT NULL,
+    instruction   TEXT NOT NULL,
+    schedule_spec TEXT NOT NULL,
+    tz            TEXT NOT NULL DEFAULT 'Asia/Jakarta',
+    next_run_at   INTEGER,
+    last_run_at   INTEGER,
+    last_status   TEXT,
+    run_count     INTEGER NOT NULL DEFAULT 0,
+    max_runs      INTEGER,
+    enabled       INTEGER NOT NULL DEFAULT 1,
+    created_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_due ON scheduled_tasks(enabled, next_run_at);
+
 CREATE TABLE IF NOT EXISTS settings (
     key        TEXT PRIMARY KEY,
     value      TEXT NOT NULL,
@@ -1363,6 +1382,155 @@ def export_user_memory(user_id) -> dict:
         "facts": facts_for(f"user:{uid}", limit=500),
         "reminders": list_reminders(uid),
     }
+
+
+# --------------------------------------------------------------------------- #
+# Scheduled agentic tasks
+# --------------------------------------------------------------------------- #
+
+def add_scheduled_task(
+    user_id,
+    channel_id,
+    title: str,
+    instruction: str,
+    schedule_spec: str,
+    next_run_at: int,
+    *,
+    guild_id=None,
+    tz: str = "Asia/Jakarta",
+    max_runs: int | None = None,
+) -> int:
+    now = int(time.time())
+    with _lock:
+        conn = _connect()
+        cur = conn.execute(
+            "INSERT INTO scheduled_tasks "
+            "(user_id, guild_id, channel_id, title, instruction, schedule_spec, tz, "
+            "next_run_at, max_runs, enabled, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
+            (
+                str(user_id), _s(guild_id), str(channel_id), title.strip(), instruction.strip(),
+                schedule_spec, tz, int(next_run_at),
+                int(max_runs) if max_runs is not None else None, now,
+            ),
+        )
+        conn.commit()
+        return int(cur.lastrowid)
+
+
+def count_active_scheduled_tasks(user_id) -> int:
+    with _lock:
+        conn = _connect()
+        row = conn.execute(
+            "SELECT COUNT(*) FROM scheduled_tasks WHERE user_id = ? AND enabled = 1",
+            (str(user_id),),
+        ).fetchone()
+    return int(row[0]) if row else 0
+
+
+def list_scheduled_tasks(user_id=None, *, include_disabled: bool = True) -> list[dict]:
+    clauses = []
+    params = []
+    if user_id is not None:
+        clauses.append("user_id = ?")
+        params.append(str(user_id))
+    if not include_disabled:
+        clauses.append("enabled = 1")
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    with _lock:
+        conn = _connect()
+        rows = conn.execute(
+            f"SELECT * FROM scheduled_tasks{where} ORDER BY enabled DESC, next_run_at ASC, id ASC",
+            params,
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_scheduled_task(task_id: int, user_id=None) -> dict | None:
+    with _lock:
+        conn = _connect()
+        if user_id is None:
+            row = conn.execute("SELECT * FROM scheduled_tasks WHERE id = ?", (int(task_id),)).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM scheduled_tasks WHERE id = ? AND user_id = ?",
+                (int(task_id), str(user_id)),
+            ).fetchone()
+    return dict(row) if row else None
+
+
+def due_scheduled_tasks(now: int | None = None) -> list[dict]:
+    ts = int(time.time()) if now is None else int(now)
+    with _lock:
+        conn = _connect()
+        rows = conn.execute(
+            "SELECT * FROM scheduled_tasks "
+            "WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ? "
+            "ORDER BY next_run_at ASC",
+            (ts,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def mark_scheduled_task_ran(
+    task_id: int,
+    *,
+    next_run_at: int | None = None,
+    status: str = "ok",
+    now: int | None = None,
+) -> None:
+    ts = int(time.time()) if now is None else int(now)
+    with _lock:
+        conn = _connect()
+        row = conn.execute(
+            "SELECT run_count, max_runs FROM scheduled_tasks WHERE id = ?",
+            (int(task_id),),
+        ).fetchone()
+        if not row:
+            return
+        new_count = int(row["run_count"]) + 1
+        max_runs = row["max_runs"]
+        still_enabled = 1
+        if next_run_at is None or (max_runs is not None and new_count >= int(max_runs)):
+            still_enabled = 0
+            next_run_at = None
+        conn.execute(
+            "UPDATE scheduled_tasks "
+            "SET run_count = ?, last_run_at = ?, last_status = ?, next_run_at = ?, enabled = ? "
+            "WHERE id = ?",
+            (new_count, ts, str(status)[:200], next_run_at, still_enabled, int(task_id)),
+        )
+        conn.commit()
+
+
+def set_scheduled_task_enabled(
+    task_id: int, user_id, enabled: bool, *, next_run_at: int | None = None
+) -> bool:
+    with _lock:
+        conn = _connect()
+        if enabled and next_run_at is not None:
+            cur = conn.execute(
+                "UPDATE scheduled_tasks SET enabled = 1, next_run_at = ? WHERE id = ? AND user_id = ?",
+                (int(next_run_at), int(task_id), str(user_id)),
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE scheduled_tasks SET enabled = ? WHERE id = ? AND user_id = ?",
+                (1 if enabled else 0, int(task_id), str(user_id)),
+            )
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def delete_scheduled_task(task_id: int, user_id) -> bool:
+    with _lock:
+        conn = _connect()
+        cur = conn.execute(
+            "DELETE FROM scheduled_tasks WHERE id = ? AND user_id = ?",
+            (int(task_id), str(user_id)),
+        )
+        conn.commit()
+        return cur.rowcount > 0
 
 
 # --------------------------------------------------------------------------- #
