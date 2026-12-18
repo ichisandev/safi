@@ -1,4 +1,5 @@
 import asyncio
+from collections import deque
 import io
 import os
 import textwrap
@@ -219,16 +220,70 @@ async def _run_status(message, context, steps, status):
             logger.info("Status update failed: %s", e)
 
 
+_SENT_BOT_MSGS: dict[str, deque[int]] = {}
+
+
+def _track_sent_message(chat_id, sent_msg) -> None:
+    mid = getattr(sent_msg, "message_id", None)
+    if mid is None:
+        return
+    dq = _SENT_BOT_MSGS.setdefault(str(chat_id), deque(maxlen=25))
+    if not dq or dq[-1] != mid:
+        dq.append(int(mid))
+
+
+async def _delete_own_messages(message, context, chat_id: str, *, count: int = 1, target: str = "auto") -> int:
+    """Delete Safi's own replied message or last ``count`` tracked bot messages before ``message``."""
+    bot_id = getattr(context.bot, "id", None)
+    cur_mid = getattr(message, "message_id", None)
+
+    if target in ("auto", "replied"):
+        rep = getattr(message, "reply_to_message", None)
+        rep_from = getattr(rep, "from_user", None)
+        if rep is not None and rep_from is not None and (
+            (bot_id is not None and rep_from.id == bot_id) or getattr(rep_from, "is_bot", False)
+        ):
+            try:
+                await context.bot.delete_message(chat_id=message.chat.id, message_id=rep.message_id)
+                dq = _SENT_BOT_MSGS.get(str(chat_id))
+                if dq and rep.message_id in dq:
+                    dq.remove(rep.message_id)
+                return 1
+            except TelegramError as exc:
+                logger.warning("Failed deleting replied Telegram bot message: %s", exc)
+                return 0
+        if target == "replied":
+            return 0
+
+    dq = _SENT_BOT_MSGS.get(str(chat_id))
+    if not dq:
+        return 0
+    limit = max(1, min(int(count), 5))
+    candidates = [m for m in reversed(dq) if cur_mid is None or m < cur_mid][:limit]
+    deleted = 0
+    for mid in candidates:
+        try:
+            await context.bot.delete_message(chat_id=message.chat.id, message_id=mid)
+            deleted += 1
+        except TelegramError as exc:
+            logger.warning("Failed deleting Telegram bot message %s: %s", mid, exc)
+        try:
+            dq.remove(mid)
+        except ValueError:
+            pass
+    return deleted
+
+
 async def _finish(message, context, status_msg, text):
     """Turn the status message into ``text``, or reply normally if there is none
     or the edit fails."""
     if status_msg is not None:
         try:
             await status_msg.edit_text(text)
-            return
+            return status_msg
         except TelegramError as e:
             logger.info("Status edit failed (%s); sending a new message", e)
-    await _reply(message, context, text)
+    return await _reply(message, context, text)
 
 
 async def _execute_pending_actions(message, context, actions: list[dict], chat_id: str, guild_id) -> None:
@@ -236,12 +291,13 @@ async def _execute_pending_actions(message, context, actions: list[dict], chat_i
         kind = act.get("type")
         try:
             if kind == "poll":
-                await context.bot.send_poll(
+                sent = await context.bot.send_poll(
                     chat_id=message.chat.id,
                     question=act["question"],
                     options=act["options"],
                     is_anonymous=False,
                 )
+                _track_sent_message(chat_id, sent)
                 store.store_message(
                     chat_id, "assistant",
                     f"*sending poll, question={act['question']}, options={act['options']}",
@@ -250,18 +306,28 @@ async def _execute_pending_actions(message, context, actions: list[dict], chat_i
             elif kind == "image" and act.get("bytes"):
                 caption = act.get("caption") or "berikut request gambarmu!😊"
                 with io.BytesIO(act["bytes"]) as buf:
-                    await context.bot.send_photo(chat_id=message.chat.id, photo=buf, caption=caption[:1024])
+                    sent = await context.bot.send_photo(chat_id=message.chat.id, photo=buf, caption=caption[:1024])
+                _track_sent_message(chat_id, sent)
                 store.store_message(chat_id, "assistant", caption, guild_id=guild_id)
             elif kind == "file" and act.get("bytes"):
                 fname = act.get("filename") or "output.txt"
                 buf = io.BytesIO(act["bytes"])
                 buf.name = fname
-                await context.bot.send_document(
+                sent = await context.bot.send_document(
                     chat_id=message.chat.id,
                     document=buf,
                     caption=f"📄 {fname}",
                 )
+                _track_sent_message(chat_id, sent)
                 store.store_message(chat_id, "assistant", f"*sent file {fname}", guild_id=guild_id)
+            elif kind == "delete_bot_messages":
+                await _delete_own_messages(
+                    message,
+                    context,
+                    chat_id,
+                    count=int(act.get("count") or 1),
+                    target=str(act.get("target") or "auto"),
+                )
         except Exception as exc:  # noqa: BLE001
             logger.error("Failed executing pending action %s: %s", kind, exc)
 
@@ -340,12 +406,15 @@ async def main(update, context):
         await _finish(message, context, status["msg"], "Maaf yaa, aku lagi nggak bisa jawab sekarang 😔")
         return
 
+    sent_reply_msgs = []
     if result:
         reply = strip_name_prefix(result)
         first, *rest = chunk_text(reply)
-        await _finish(message, context, status["msg"], first)
+        sent_first = await _finish(message, context, status["msg"], first)
+        if sent_first is not None:
+            sent_reply_msgs.append(sent_first)
         for part in rest:
-            await context.bot.send_message(chat_id=message.chat.id, text=part)
+            sent_reply_msgs.append(await context.bot.send_message(chat_id=message.chat.id, text=part))
         store.store_message(chat_id, "assistant", reply, guild_id=guild_id)
     elif status["msg"] is not None:
         try:
@@ -354,4 +423,6 @@ async def main(update, context):
             pass
 
     await _execute_pending_actions(message, context, pending_actions, chat_id, guild_id)
+    for sm in sent_reply_msgs:
+        _track_sent_message(chat_id, sm)
     asyncio.create_task(_learn(user_id, guild_id, user_text, chat_id))

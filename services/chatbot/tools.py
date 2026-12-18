@@ -545,6 +545,34 @@ _MANAGE_SCHEDULED_TASKS_TOOL = {
 }
 
 
+_DELETE_MESSAGE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "delete_my_message",
+        "description": (
+            "Hapus pesan atau gambar yang dikirim oleh bot sendiri di chat ini "
+            "(baik pesan bot spesifik yang sedang di-reply pengguna, maupun 1–5 pesan/gambar "
+            "terakhir milik bot). Hanya menghapus pesan milik bot sendiri, bukan pesan orang lain."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer",
+                    "description": "Jumlah pesan/gambar bot terakhir yang dihapus (1-5, default 1). Diabaikan jika pengguna me-reply pesan bot tertentu.",
+                },
+                "target": {
+                    "type": "string",
+                    "enum": ["auto", "replied", "recent"],
+                    "description": "'auto' (default: hapus pesan bot yang di-reply jika ada, else pesan bot terakhir), 'replied', atau 'recent'.",
+                },
+            },
+            "required": [],
+        },
+    },
+}
+
+
 _ALL_TOOLS = [
     _FETCH_TOOL,
     _RECALL_TOOL,
@@ -564,6 +592,7 @@ _ALL_TOOLS = [
     _EXPORT_FILE_TOOL,
     _SCHEDULE_TASK_TOOL,
     _MANAGE_SCHEDULED_TASKS_TOOL,
+    _DELETE_MESSAGE_TOOL,
 ]
 
 
@@ -905,6 +934,18 @@ def _execute_tool(
             return reply or f"Tugas [#{tid}] selesai dijalankan tanpa teks output."
         return f"Aksi tidak dikenal: {action}"
 
+    if name == "delete_my_message":
+        try:
+            count = max(1, min(int(args.get("count") or 1), 5))
+        except (TypeError, ValueError):
+            count = 1
+        target = (args.get("target") or "auto").strip().lower()
+        if target not in ("auto", "replied", "recent"):
+            target = "auto"
+        if pending_actions is not None:
+            pending_actions.append({"type": "delete_bot_messages", "count": count, "target": target})
+        return f"Siap menghapus {count} pesan/gambar terakhir milikku di chat ini."
+
     return f"Tool tidak dikenal: {name}"
 
 
@@ -968,6 +1009,8 @@ def describe_tool_call(call) -> str:
         line = f"🗓️ Menjadwalkan tugas: {args.get('title', '')}"
     elif name == "manage_scheduled_tasks":
         line = f"🗓️ Mengelola tugas terjadwal ({args.get('action', 'list')})"
+    elif name == "delete_my_message":
+        line = "🗑️ Menghapus pesanku…"
     else:
         line = f"🔧 {name}"
     return _short(line, _STATUS_ARG_CHARS + 20)

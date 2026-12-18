@@ -211,3 +211,40 @@ def test_generate_image_env_fallback_multiformat_and_strip_names(monkeypatch):
     # 3. Private URL in image ref is refused (SSRF guard)
     monkeypatch.setattr(generate_image.urlreader, "_is_public_host", lambda h: False)
     assert generate_image._decode_image_ref("http://127.0.0.1:8080/secret.png") is None
+
+
+def test_delete_my_message_tool_and_handler():
+    import asyncio
+    from types import SimpleNamespace
+    from services.chatbot import chatbot
+
+    pending = []
+    out = tools._execute_tool(
+        "delete_my_message",
+        json.dumps({"count": 99, "target": "recent"}),
+        pending_actions=pending,
+    )
+    assert "Siap menghapus 5" in out
+    assert pending == [{"type": "delete_bot_messages", "count": 5, "target": "recent"}]
+
+    chatbot._SENT_BOT_MSGS.clear()
+    chatbot._track_sent_message("chat1", SimpleNamespace(message_id=101))
+    chatbot._track_sent_message("chat1", SimpleNamespace(message_id=102))
+
+    deleted = []
+
+    class _FakeBot:
+        id = 777
+
+        async def delete_message(self, chat_id, message_id):
+            deleted.append((chat_id, message_id))
+
+    msg = SimpleNamespace(
+        message_id=105,
+        chat=SimpleNamespace(id="chat1"),
+        reply_to_message=None,
+    )
+    ctx = SimpleNamespace(bot=_FakeBot())
+    n = asyncio.run(chatbot._delete_own_messages(msg, ctx, "chat1", count=1, target="recent"))
+    assert n == 1
+    assert deleted == [("chat1", 102)]
