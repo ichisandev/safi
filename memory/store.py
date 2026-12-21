@@ -91,6 +91,13 @@ CREATE TABLE IF NOT EXISTS persona (
     updated_at    INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS persona_overlays (
+    channel_id  TEXT PRIMARY KEY,
+    overlay     TEXT NOT NULL,
+    updated_by  TEXT,
+    updated_at  INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS prefs (
     user_id    TEXT PRIMARY KEY,
     optout     INTEGER NOT NULL DEFAULT 0,   -- 1 = user opted out of memory/fact extraction
@@ -860,6 +867,43 @@ def clear_persona(guild_id) -> bool:
     with _lock:
         conn = _connect()
         cur = conn.execute("DELETE FROM persona WHERE guild_id = ?", (_s(guild_id),))
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def get_persona_overlay(channel_id) -> str | None:
+    if channel_id is None:
+        return None
+    with _lock:
+        conn = _connect()
+        row = conn.execute(
+            "SELECT overlay FROM persona_overlays WHERE channel_id = ?",
+            (str(channel_id),),
+        ).fetchone()
+    return row["overlay"] if row else None
+
+
+def set_persona_overlay(channel_id, overlay: str, updated_by=None) -> None:
+    with _lock:
+        conn = _connect()
+        conn.execute(
+            "INSERT INTO persona_overlays (channel_id, overlay, updated_by, updated_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(channel_id) DO UPDATE SET overlay = excluded.overlay, "
+            "updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+            (str(channel_id), overlay, _s(updated_by), int(time.time())),
+        )
+        conn.commit()
+
+
+def clear_persona_overlay(channel_id) -> bool:
+    if channel_id is None:
+        return False
+    with _lock:
+        conn = _connect()
+        cur = conn.execute(
+            "DELETE FROM persona_overlays WHERE channel_id = ?",
+            (str(channel_id),),
+        )
         conn.commit()
         return cur.rowcount > 0
 

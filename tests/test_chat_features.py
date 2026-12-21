@@ -193,4 +193,5 @@ def testgenerate_with_tools_advertises_all_tools(monkeypatch):
         "schedule_task",
         "manage_scheduled_tasks",
         "delete_my_message",
+        "manage_persona",
     ]]

@@ -417,3 +417,82 @@ def test_logger_redacts_secrets(monkeypatch):
     assert "AAH1234567890abcdefghij" not in cleaned
     assert "my-super-secret-api-key-999" not in cleaned
     assert "[REDACTED]" in cleaned
+
+
+def test_manage_persona_overlay_and_prompt(tmp_path):
+    import json
+    from memory import store
+    from services.chatbot import brain, tools
+
+    store.init(str(tmp_path / "persona_overlay.db"))
+    try:
+        # 1. DM user (guild_id=None) can set, show, and reset without admin
+        res_set = tools._execute_tool(
+            "manage_persona",
+            json.dumps({"persona": "Berbicaralah seperti bajak laut yang ceria."}),
+            guild_id=None,
+            channel_id="dm-1",
+            caller_user_id="u1",
+            is_admin=False,
+        )
+        assert "berhasil disimpan" in res_set
+        assert store.get_persona_overlay("dm-1") == "Berbicaralah seperti bajak laut yang ceria."
+        assert store.get_persona_overlay("dm-2") is None
+
+        # 2. build_messages injects overlay into system prompt for dm-1, not dm-2
+        msgs_dm1 = brain.build_messages(
+            channel_id="dm-1", guild_id=None, user_id="u1", current_text="halo"
+        )
+        assert "bajak laut yang ceria" in msgs_dm1[0]["content"]
+        msgs_dm2 = brain.build_messages(
+            channel_id="dm-2", guild_id=None, user_id="u2", current_text="halo"
+        )
+        assert "bajak laut yang ceria" not in msgs_dm2[0]["content"]
+
+        # 3. Reset removes overlay
+        res_reset = tools._execute_tool(
+            "manage_persona",
+            json.dumps({"reset": True}),
+            guild_id=None,
+            channel_id="dm-1",
+            caller_user_id="u1",
+            is_admin=False,
+        )
+        assert "direset" in res_reset
+        assert store.get_persona_overlay("dm-1") is None
+
+        # 4. In a group chat, non-admin is blocked from set/reset, admin is allowed
+        res_denied = tools._execute_tool(
+            "manage_persona",
+            json.dumps({"persona": "tsundere"}),
+            guild_id="g1",
+            channel_id="c1",
+            caller_user_id="u2",
+            is_admin=False,
+        )
+        assert "admin" in res_denied.lower()
+        assert store.get_persona_overlay("c1") is None
+
+        res_admin = tools._execute_tool(
+            "manage_persona",
+            json.dumps({"persona": "tsundere"}),
+            guild_id="g1",
+            channel_id="c1",
+            caller_user_id="u1",
+            is_admin=True,
+        )
+        assert "berhasil disimpan" in res_admin
+        assert store.get_persona_overlay("c1") == "tsundere"
+
+        # Non-admin can still show
+        res_show = tools._execute_tool(
+            "manage_persona",
+            json.dumps({"show": True}),
+            guild_id="g1",
+            channel_id="c1",
+            caller_user_id="u2",
+            is_admin=False,
+        )
+        assert "tsundere" in res_show
+    finally:
+        store.close()
