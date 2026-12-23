@@ -75,12 +75,31 @@ async def route(update, context):
             caption=(msg.caption or "").strip() or None,
         )
         user_message = f"[gambar #{iid}]" + (f" {msg.caption}" if msg.caption else "")
+    elif getattr(msg, "video", None) or getattr(msg, "video_note", None) or getattr(msg, "animation", None):
+        vobj = getattr(msg, "video", None) or getattr(msg, "video_note", None) or getattr(msg, "animation", None)
+        fname = getattr(vobj, "file_name", None) or (
+            "video_note.mp4" if getattr(msg, "video_note", None) else
+            "animation.mp4" if getattr(msg, "animation", None) else "video.mp4"
+        )
+        vid = store.store_video(
+            chat_id,
+            vobj.file_id,
+            guild_id=guild_id,
+            message_id=str(getattr(msg, "message_id", "")) or None,
+            user_id=str(msg.from_user.id),
+            author=username,
+            filename=fname,
+            caption=(msg.caption or "").strip() or None,
+            duration=getattr(vobj, "duration", None),
+        )
+        user_message = f"[video #{vid}: {fname}]" + (f" {msg.caption}" if msg.caption else "")
     elif getattr(msg, "voice", None) or getattr(msg, "audio", None):
         user_message = "*mengirim pesan suara*" + (f" {msg.caption}" if msg.caption else "")
     elif getattr(msg, "document", None):
         fname = getattr(msg.document, "file_name", "dokumen")
         mime = getattr(msg.document, "mime_type", None)
-        if media.classify_attachment(fname, mime) == "image":
+        kind = media.classify_attachment(fname, mime)
+        if kind == "image":
             iid = store.store_image(
                 chat_id,
                 msg.document.file_id,
@@ -92,6 +111,18 @@ async def route(update, context):
                 caption=(msg.caption or "").strip() or None,
             )
             user_message = f"[gambar #{iid}: {fname}]" + (f" {msg.caption}" if msg.caption else "")
+        elif kind == "video":
+            vid = store.store_video(
+                chat_id,
+                msg.document.file_id,
+                guild_id=guild_id,
+                message_id=str(getattr(msg, "message_id", "")) or None,
+                user_id=str(msg.from_user.id),
+                author=username,
+                filename=fname,
+                caption=(msg.caption or "").strip() or None,
+            )
+            user_message = f"[video #{vid}: {fname}]" + (f" {msg.caption}" if msg.caption else "")
         else:
             user_message = f"*mengirim dokumen ({fname})*" + (f" {msg.caption}" if msg.caption else "")
 

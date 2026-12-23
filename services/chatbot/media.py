@@ -41,7 +41,11 @@ TEXT_EXTENSIONS = frozenset({
 })
 
 AUDIO_EXTENSIONS = frozenset({
-    ".ogg", ".oga", ".opus", ".mp3", ".wav", ".m4a", ".webm", ".flac",
+    ".ogg", ".oga", ".opus", ".mp3", ".wav", ".m4a", ".flac",
+})
+
+VIDEO_EXTENSIONS = frozenset({
+    ".mp4", ".mov", ".m4v", ".mkv", ".avi", ".3gp", ".webm",
 })
 
 
@@ -51,7 +55,13 @@ def classify_attachment(filename: str, content_type: str | None = None) -> str:
 
     if ct.startswith("image/") or ext in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
         return "image"
-    if ct.startswith("audio/") or ext in AUDIO_EXTENSIONS:
+    if ct.startswith("video/"):
+        return "video"
+    if ct.startswith("audio/"):
+        return "audio"
+    if ext in VIDEO_EXTENSIONS:
+        return "video"
+    if ext in AUDIO_EXTENSIONS:
         return "audio"
     if ct.startswith("text/") or ct in {"application/json", "application/pdf", "application/xml"}:
         return "document"

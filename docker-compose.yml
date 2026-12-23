@@ -53,7 +53,7 @@ services:
     image: safi:latest
     container_name: project-safi
     restart: unless-stopped
-    mem_limit: 512m
+    mem_limit: 768m
     logging: *default-logging
     env_file:
       - .env

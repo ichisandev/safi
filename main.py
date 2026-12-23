@@ -58,7 +58,12 @@ def main():
     app.add_handler(CallbackQueryHandler(model_switch.handle_callback, pattern=f"^{model_switch.CALLBACK_PREFIX}"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, response))
     app.add_handler(MessageHandler(filters.PHOTO, response))
-    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO | filters.Document.ALL, response))
+    app.add_handler(
+        MessageHandler(
+            filters.VOICE | filters.AUDIO | filters.VIDEO | filters.VIDEO_NOTE | filters.ANIMATION | filters.Document.ALL,
+            response,
+        )
+    )
 
     app.run_polling()
 

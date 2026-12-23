@@ -10,7 +10,7 @@ from telegram.error import BadRequest, TelegramError
 from utils import config
 from utils.logger import logger
 from memory import store
-from . import brain, content_fetcher, gemini, media, tools
+from . import brain, content_fetcher, gemini, media, tools, video
 
 _CHUNK_WIDTH = 4000  # Telegram caps messages at 4096 chars
 _STREAM_EDIT_INTERVAL = 1.0  # seconds between progressive streaming edits
@@ -100,8 +100,57 @@ async def _photo_of(message):
     return None
 
 
-async def _attachment_context(message, context) -> str | None:
-    """Transcribe voice/audio or extract text from a document attachment, if any."""
+def _video_of(message):
+    """Return ``(media_obj, filename)`` for a video/video_note/animation/video-document on message or reply."""
+    def _from_msg(m):
+        if m is None:
+            return None
+        v = getattr(m, "video", None)
+        if v is not None:
+            return v, getattr(v, "file_name", None) or "video.mp4"
+        vn = getattr(m, "video_note", None)
+        if vn is not None:
+            return vn, "video_note.mp4"
+        an = getattr(m, "animation", None)
+        if an is not None:
+            return an, getattr(an, "file_name", None) or "animation.mp4"
+        doc = getattr(m, "document", None)
+        if doc is not None and media.classify_attachment(
+            getattr(doc, "file_name", ""), getattr(doc, "mime_type", None)
+        ) == "video":
+            return doc, getattr(doc, "file_name", None) or "video.mp4"
+        return None
+
+    return _from_msg(message) or _from_msg(getattr(message, "reply_to_message", None))
+
+
+async def _attachment_context(message, context, *, question: str | None = None) -> str | None:
+    """Analyze video, transcribe voice/audio, or extract text from a document attachment."""
+    vid_pair = _video_of(message)
+    if vid_pair is not None:
+        vobj, fname = vid_pair
+        fsize = getattr(vobj, "file_size", None)
+        max_b = video._max_video_bytes()
+        if isinstance(fsize, int) and fsize > max_b:
+            return (
+                f"### Video dari pengguna ({fname})\n"
+                f"Ukuran file ({fsize / (1024 * 1024):.1f} MB) melebihi batas download Telegram Bot API ({max_b // (1024 * 1024)} MB)."
+            )
+        try:
+            await context.bot.send_chat_action(chat_id=message.chat.id, action="typing")
+            raw = await content_fetcher.get_file_bytes(vobj.file_id, context)
+            analysis = await asyncio.to_thread(
+                video.analyze_video,
+                raw,
+                question=question,
+                filename=fname,
+                cache_key=getattr(vobj, "file_unique_id", None) or vobj.file_id,
+            )
+            return f"### Analisis video yang dikirim pengguna ({fname})\n{analysis}"
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed processing Telegram video: %s", exc)
+            return f"### Video dari pengguna ({fname})\nGagal memproses video: {exc}"
+
     voice = getattr(message, "voice", None) or getattr(message, "audio", None)
     if voice is not None:
         try:
@@ -340,7 +389,7 @@ async def main(update, context):
     user_text = message.text or message.caption or ""
 
     extra_parts = []
-    att_ctx = await _attachment_context(message, context)
+    att_ctx = await _attachment_context(message, context, question=user_text or None)
     if att_ctx:
         extra_parts.append(att_ctx)
     rep_ctx = _reply_context(message)
@@ -380,6 +429,12 @@ async def main(update, context):
         )
         return fut.result(timeout=15)
 
+    def fetch_video_bytes(file_id: str) -> bytes:
+        fut = asyncio.run_coroutine_threadsafe(
+            content_fetcher.get_file_bytes(file_id, context), loop
+        )
+        return fut.result(timeout=45)
+
     caller_is_admin = str(user_id) in {str(i) for i in config.ADMIN_IDS}
     if not caller_is_admin and guild_id is not None:
         try:
@@ -397,6 +452,7 @@ async def main(update, context):
             on_delta=on_delta,
             pending_actions=pending_actions,
             fetch_image_b64=fetch_image_b64,
+            fetch_video_bytes=fetch_video_bytes,
             is_admin=caller_is_admin,
         )
     finally:

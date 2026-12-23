@@ -14,7 +14,7 @@ from utils import config, metrics
 from utils.logger import logger
 from memory import store
 from services.embed_component import generate_image
-from . import brain, content_fetcher, gemini, power_tools, scheduler, urlreader, utilities, websearch
+from . import brain, content_fetcher, gemini, power_tools, scheduler, urlreader, utilities, video, websearch
 
 
 def format_time(ts, tz_name: str = "Asia/Jakarta") -> str:
@@ -383,6 +383,53 @@ _INSPECT_IMAGE_TOOL = {
 }
 
 
+_INSPECT_VIDEO_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "inspect_video",
+        "description": (
+            "Lihat dan analisis video/video note/animasi yang dikirim sebelumnya di chat/grup ini "
+            "menggunakan frame storyboard + transkrip audio. Mendukung zoom ke rentang waktu tertentu "
+            "(start_sec / end_sec) untuk melihat detail momen tertentu lebih jelas."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "question": {
+                    "type": "string",
+                    "description": "Apa yang ingin dilihat atau ditanyakan tentang video tersebut.",
+                },
+                "video_id": {
+                    "type": "integer",
+                    "description": "ID video spesifik jika diketahui (mis. dari '[video #5]' di riwayat).",
+                },
+                "author": {
+                    "type": "string",
+                    "description": "Filter berdasarkan nama pengirim video (opsional).",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Kata kunci dari caption, nama file, atau deskripsi video (opsional).",
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "0 = video terbaru yang cocok (default), 1 = sebelumnya lagi, dst.",
+                },
+                "start_sec": {
+                    "type": "number",
+                    "description": "Opsional: detik mulai untuk zoom ke segmen video tertentu (mis. 30).",
+                },
+                "end_sec": {
+                    "type": "number",
+                    "description": "Opsional: detik akhir untuk zoom ke segmen video tertentu (mis. 60).",
+                },
+            },
+            "required": ["question"],
+        },
+    },
+}
+
+
 _ANALYZE_YOUTUBE_TOOL = {
     "type": "function",
     "function": {
@@ -622,6 +669,7 @@ _ALL_TOOLS = [
     _CONVERT_UNITS_TOOL,
     _WORLD_CLOCK_TOOL,
     _INSPECT_IMAGE_TOOL,
+    _INSPECT_VIDEO_TOOL,
     _ANALYZE_YOUTUBE_TOOL,
     _DEEP_RESEARCH_TOOL,
     _PYTHON_SANDBOX_TOOL,
@@ -643,6 +691,7 @@ def _execute_tool(
     author=None,
     pending_actions=None,
     fetch_image_b64=None,
+    fetch_video_bytes=None,
     is_admin: bool = False,
 ) -> str:
     """Dispatch one LLM tool call and return its string result."""
@@ -834,6 +883,72 @@ def _execute_tool(
         who = rec.get("author") or "Pengguna"
         fname = rec.get("filename") or "gambar"
         return f"[Gambar #{rec['id']} dari {who} ({fname})]\n{desc}"
+
+    if name == "inspect_video":
+        question = (args.get("question") or "").strip() or "Jelaskan apa yang terjadi di video ini."
+        start_sec = args.get("start_sec")
+        end_sec = args.get("end_sec")
+        try:
+            start_sec = float(start_sec) if start_sec is not None else None
+        except (TypeError, ValueError):
+            start_sec = None
+        try:
+            end_sec = float(end_sec) if end_sec is not None else None
+        except (TypeError, ValueError):
+            end_sec = None
+
+        rec = None
+        raw_id = args.get("video_id")
+        if raw_id is not None and not isinstance(raw_id, bool):
+            try:
+                vid = int(raw_id)
+            except (TypeError, ValueError):
+                return "video_id harus berupa angka."
+            if guild_id is None:
+                rec = store.get_video(vid, channel_id=channel_id, guild_id=None)
+            else:
+                rec = store.get_video(vid, guild_id=guild_id)
+        else:
+            try:
+                offset = max(0, int(args.get("offset") or 0))
+            except (TypeError, ValueError):
+                offset = 0
+            author_f = (args.get("author") or "").strip() or None
+            query_f = (args.get("query") or "").strip() or None
+            if guild_id is None:
+                rows = store.recent_videos(
+                    channel_id, guild_id=None, author=author_f, query=query_f, limit=offset + 5
+                )
+            else:
+                rows = store.recent_videos(
+                    channel_id, guild_id=guild_id, author=author_f, query=query_f, limit=offset + 5
+                )
+            if offset < len(rows):
+                rec = rows[offset]
+
+        if rec is None:
+            return "Tidak ditemukan video sebelumnya yang cocok di percakapan ini."
+        if fetch_video_bytes is None:
+            return "Pengambilan video Telegram tidak tersedia di konteks ini."
+        fname = rec.get("filename") or "video.mp4"
+        try:
+            raw_bytes = fetch_video_bytes(rec["url"])
+            analysis = video.analyze_video(
+                raw_bytes,
+                question=question,
+                filename=fname,
+                start_sec=start_sec,
+                end_sec=end_sec,
+                cache_key=f"vid-{rec['id']}",
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("inspect_video failed: %s", exc)
+            return f"Gagal menganalisis video: {exc}"
+
+        if not rec.get("description") and analysis:
+            store.update_video_description(rec["id"], analysis[:1500])
+        who = rec.get("author") or "Pengguna"
+        return f"[Video #{rec['id']} dari {who} ({fname})]\n{analysis}"
 
     if name == "analyze_youtube":
         return power_tools.analyze_youtube(
@@ -1065,6 +1180,10 @@ def describe_tool_call(call) -> str:
         iid = args.get("image_id")
         prefix = f"🖼️ Melihat gambar #{iid}: " if iid is not None else "🖼️ Melihat gambar: "
         line = prefix + str(args.get("question", ""))
+    elif name == "inspect_video":
+        vid = args.get("video_id")
+        prefix = f"🎬 Melihat video #{vid}: " if vid is not None else "🎬 Melihat video: "
+        line = prefix + str(args.get("question", ""))
     elif name == "analyze_youtube":
         target = args.get("question") or args.get("url", "")
         line = f"🎬 Menganalisis YouTube: {target}"
@@ -1109,6 +1228,7 @@ _SLOW_TOOL_TIMEOUTS = {
     "generate_image": 120.0,
     "deep_research": 60.0,
     "analyze_youtube": 60.0,
+    "inspect_video": 90.0,
 }
 _MAX_TOOL_RESULT_CHARS = int(os.environ.get("MAX_TOOL_RESULT_CHARS", "8000"))
 
@@ -1131,6 +1251,7 @@ def generate_with_tools(
     on_delta=None,
     pending_actions=None,
     fetch_image_b64=None,
+    fetch_video_bytes=None,
     allow_schedule: bool = True,
     is_admin: bool = False,
 ):
@@ -1191,6 +1312,7 @@ def generate_with_tools(
                 author=author,
                 pending_actions=local_action_lists[idx] if pending_actions is not None else None,
                 fetch_image_b64=fetch_image_b64,
+                fetch_video_bytes=fetch_video_bytes,
                 is_admin=is_admin,
             )
 

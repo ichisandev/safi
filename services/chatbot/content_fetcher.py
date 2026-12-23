@@ -6,13 +6,17 @@ import httpx
 from PIL import Image
 
 
-async def get_file_base64(file_id: str, context) -> str:
-    """Download a Telegram file by ``file_id`` and return base64-encoded bytes."""
+async def get_file_bytes(file_id: str, context) -> bytes:
+    """Download a Telegram file by ``file_id`` and return raw bytes."""
     file = await context.bot.get_file(file_id)
     byte_stream = BytesIO()
     await file.download_to_memory(out=byte_stream)
-    byte_stream.seek(0)
-    return base64.b64encode(byte_stream.read()).decode("utf-8")
+    return byte_stream.getvalue()
+
+
+async def get_file_base64(file_id: str, context) -> str:
+    """Download a Telegram file by ``file_id`` and return base64-encoded bytes."""
+    return base64.b64encode(await get_file_bytes(file_id, context)).decode("utf-8")
 
 
 async def get_image_base64(photo, context):

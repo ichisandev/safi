@@ -176,6 +176,22 @@ CREATE TABLE IF NOT EXISTS images (
 );
 CREATE INDEX IF NOT EXISTS idx_images_channel_ts ON images(channel_id, ts);
 
+CREATE TABLE IF NOT EXISTS videos (
+    id          INTEGER PRIMARY KEY,
+    guild_id    TEXT,
+    channel_id  TEXT NOT NULL,
+    message_id  TEXT,
+    user_id     TEXT,
+    author      TEXT,
+    filename    TEXT,
+    url         TEXT NOT NULL,
+    caption     TEXT,
+    duration    REAL,
+    description TEXT,
+    ts          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_videos_channel_ts ON videos(channel_id, ts);
+
 CREATE TABLE IF NOT EXISTS scheduled_tasks (
     id            INTEGER PRIMARY KEY,
     user_id       TEXT NOT NULL,
@@ -1389,6 +1405,108 @@ def recent_images(
     sql = (
         "SELECT id, guild_id, channel_id, message_id, user_id, author, filename, url, caption, description, ts "
         "FROM images WHERE " + " AND ".join(clauses) + " ORDER BY id DESC LIMIT ?"
+    )
+    params.append(limit)
+    with _lock:
+        conn = _connect()
+        rows = conn.execute(sql, params).fetchall()
+    return [dict(r) for r in rows]
+
+
+# --------------------------------------------------------------------------- #
+# Video history (for revisiting earlier videos via inspect_video tool)
+# --------------------------------------------------------------------------- #
+
+def store_video(
+    channel_id,
+    url: str,
+    *,
+    guild_id=None,
+    message_id=None,
+    user_id=None,
+    author=None,
+    filename=None,
+    caption=None,
+    duration=None,
+    description=None,
+) -> int:
+    """Record a video attachment in SQLite so it can be inspected later."""
+    with _lock:
+        conn = _connect()
+        cur = conn.execute(
+            "INSERT INTO videos (guild_id, channel_id, message_id, user_id, author, filename, url, caption, duration, description, ts) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                _s(guild_id), str(channel_id), _s(message_id), _s(user_id),
+                author, filename, url, caption,
+                float(duration) if duration is not None else None,
+                description, int(time.time()),
+            ),
+        )
+        conn.commit()
+        return cur.lastrowid
+
+
+def update_video_description(video_id: int, description: str) -> None:
+    with _lock:
+        conn = _connect()
+        conn.execute(
+            "UPDATE videos SET description = ? WHERE id = ?",
+            (description, int(video_id)),
+        )
+        conn.commit()
+
+
+def get_video(video_id: int, *, channel_id=None, guild_id=_UNSET) -> dict | None:
+    """Fetch one video record by id, strictly scoped to channel/guild."""
+    clauses = ["id = ?"]
+    params = [int(video_id)]
+    if guild_id is not _UNSET:
+        clauses.append("guild_id IS ?")
+        params.append(_s(guild_id))
+    if channel_id is not None:
+        clauses.append("channel_id = ?")
+        params.append(str(channel_id))
+    with _lock:
+        conn = _connect()
+        row = conn.execute(
+            "SELECT id, guild_id, channel_id, message_id, user_id, author, filename, url, caption, duration, description, ts "
+            "FROM videos WHERE " + " AND ".join(clauses),
+            params,
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def recent_videos(
+    channel_id=None,
+    *,
+    guild_id=_UNSET,
+    author: str | None = None,
+    query: str | None = None,
+    limit: int = 10,
+) -> list[dict]:
+    """Return recent recorded videos (newest first), strictly scoped to channel/guild."""
+    limit = max(1, min(int(limit), 50))
+    clauses = []
+    params = []
+    if guild_id is not _UNSET:
+        clauses.append("guild_id IS ?")
+        params.append(_s(guild_id))
+    if channel_id is not None:
+        clauses.append("channel_id = ?")
+        params.append(str(channel_id))
+    if author:
+        clauses.append("LOWER(author) LIKE LOWER(?)")
+        params.append(f"%{author.strip()}%")
+    if query:
+        q = f"%{query.strip()}%"
+        clauses.append("(LOWER(COALESCE(caption, '')) LIKE LOWER(?) OR LOWER(COALESCE(filename, '')) LIKE LOWER(?) OR LOWER(COALESCE(description, '')) LIKE LOWER(?))")
+        params.extend([q, q, q])
+    if not clauses:
+        return []
+    sql = (
+        "SELECT id, guild_id, channel_id, message_id, user_id, author, filename, url, caption, duration, description, ts "
+        "FROM videos WHERE " + " AND ".join(clauses) + " ORDER BY id DESC LIMIT ?"
     )
     params.append(limit)
     with _lock:
