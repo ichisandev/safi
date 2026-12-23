@@ -61,6 +61,9 @@ services:
       ENABLE_BROWSER: "1"
       LIGHTPANDA_CDP: ${LIGHTPANDA_CDP:-ws://unmei-lightpanda:9222}
       SEARXNG_URL: ${SEARXNG_URL:-http://unmei-searxng:8080}
+      AUDIO_BASE_URL: ${AUDIO_BASE_URL:-http://unmei-whisper:8000/v1}
+      AUDIO_API_KEY: ${AUDIO_API_KEY:-local}
+      AUDIO_MODEL: ${AUDIO_MODEL:-Systran/faster-whisper-base}
     volumes:
       - safi-data:/data
       # database.json must EXIST as a file before `up`: [ -f database.json ] || echo '{"rooms": []}' > database.json

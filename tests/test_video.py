@@ -146,5 +146,46 @@ def test_inspect_video_tool(tmp_path, monkeypatch):
             "end_sec": 60.0,
             "question": "Menit berapa menang?",
         }
+        # SSRF guard on direct private URL in Safi too
+        bad = tools._execute_tool(
+            "inspect_video",
+            json.dumps({"url": "http://127.0.0.1/internal.mp4", "question": "cek"}),
+            guild_id="chat1",
+            channel_id="chat1",
+        )
+        assert "diblokir" in bad
     finally:
         store.close()
+
+
+def test_ytdlp_ssrf_and_section_download(monkeypatch):
+    from types import SimpleNamespace
+    import pytest
+
+    with pytest.raises(ValueError):
+        video.download_video_via_ytdlp("http://127.0.0.1/secret.mp4")
+    with pytest.raises(ValueError):
+        video.download_video_via_ytdlp("--exec=id")
+
+    seen_cmds = []
+
+    def fake_run(cmd, capture_output=True, text=True, timeout=75, check=False):
+        seen_cmds.append(cmd)
+        out_idx = cmd.index("-o") + 1
+        out_path = cmd[out_idx].replace("%(ext)s", "mp4")
+        with open(out_path, "wb") as fh:
+            fh.write(b"FAKE_YTDLP_MP4")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(video.subprocess, "run", fake_run)
+    monkeypatch.setattr(video.urlreader, "_is_public_host", lambda host: host == "www.tiktok.com")
+
+    raw, fname, clipped = video.download_video_via_ytdlp(
+        "https://www.tiktok.com/@u/video/123", start_sec=10, end_sec=25
+    )
+    assert raw == b"FAKE_YTDLP_MP4"
+    assert fname == "clip.mp4"
+    assert clipped is True
+    assert "--download-sections" in seen_cmds[0]
+    assert "*10.0-25.0" in seen_cmds[0]
+    assert seen_cmds[0][-2:] == ["--", "https://www.tiktok.com/@u/video/123"]

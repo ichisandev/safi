@@ -23,10 +23,11 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
+from urllib.parse import urlparse
 
 import httpx
 
-from services.chatbot import media
+from services.chatbot import media, urlreader
 from utils.logger import logger
 
 _DEFAULT_MAX_VIDEO_BYTES = 20 * 1024 * 1024  # 20 MB (Telegram Bot API download limit)
@@ -456,6 +457,191 @@ def _call_vision_storyboard(
     return (resp.json()["choices"][0]["message"].get("content") or "").strip()
 
 
+def _validate_public_video_url(url: str) -> str:
+    """Validate that ``url`` is an http(s) URL pointing to a public host (SSRF guard)."""
+    cleaned = (url or "").strip()
+    if not cleaned or cleaned.startswith("-"):
+        raise ValueError("URL video tidak valid.")
+    parsed = urlparse(cleaned)
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or not urlreader._is_public_host(parsed.hostname)
+    ):
+        raise ValueError("URL video tidak valid atau diblokir demi keamanan.")
+    return cleaned
+
+
+def _looks_like_direct_video_url(url: str) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    ext = os.path.splitext((parsed.path or "").lower())[1]
+    if ext in media.VIDEO_EXTENSIONS:
+        return True
+    if host in ("cdn.discordapp.com", "media.discordapp.net"):
+        return True
+    return False
+
+
+def download_video_url(url: str, *, max_bytes: int | None = None) -> bytes:
+    """Stream-download a direct video URL enforcing ``max_bytes`` and SSRF checks."""
+    cleaned = _validate_public_video_url(url)
+    cap = max_bytes if max_bytes is not None else _max_video_bytes()
+    chunks = bytearray()
+    with httpx.stream("GET", cleaned, timeout=60, follow_redirects=True) as resp:
+        resp.raise_for_status()
+        final_host = resp.url.host if getattr(resp, "url", None) else None
+        if final_host and not urlreader._is_public_host(final_host):
+            raise ValueError("URL tujuan redirect diblokir demi keamanan.")
+        cl = resp.headers.get("content-length")
+        if cl and cl.isdigit() and int(cl) > cap:
+            raise ValueError(f"Ukuran video ({int(cl) / (1024 * 1024):.1f} MB) melebihi batas {cap // (1024 * 1024)} MB.")
+        for chunk in resp.iter_bytes(chunk_size=65536):
+            chunks.extend(chunk)
+            if len(chunks) > cap:
+                raise ValueError(f"Ukuran video melebihi batas {cap // (1024 * 1024)} MB.")
+    return bytes(chunks)
+
+
+def download_video_via_ytdlp(
+    url: str,
+    *,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+    max_bytes: int | None = None,
+) -> tuple[bytes, str, bool]:
+    """Download a video link (TikTok, IG Reels, X, Reddit, YouTube, etc.) via ``yt-dlp``.
+
+    Returns ``(video_bytes, filename, clipped_by_ytdlp)``.
+    """
+    cleaned = _validate_public_video_url(url)
+    cap = max_bytes if max_bytes is not None else _max_video_bytes()
+    cap_mb = max(1, cap // (1024 * 1024))
+
+    def _run(use_section: bool) -> tuple[bytes, str] | None:
+        with tempfile.TemporaryDirectory(prefix="ytdlp_") as tmpdir:
+            out_tpl = os.path.join(tmpdir, "clip.%(ext)s")
+            cmd = [
+                "yt-dlp",
+                "--no-playlist",
+                "--no-warnings",
+                "--no-progress",
+                "--socket-timeout", "15",
+                "--retries", "2",
+                "--max-filesize", f"{cap_mb}M",
+                "-f", "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/b[ext=mp4]/bv*[height<=720]+ba/b",
+                "--merge-output-format", "mp4",
+                "-o", out_tpl,
+            ]
+            if use_section and (start_sec is not None or end_sec is not None):
+                lo = max(0.0, float(start_sec or 0.0))
+                hi = float(end_sec) if end_sec is not None and float(end_sec) > lo else lo + 60.0
+                hi = min(hi, lo + 180.0)
+                cmd += ["--download-sections", f"*{lo:.1f}-{hi:.1f}"]
+            cmd += ["--", cleaned]
+
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=75, check=False)
+            except FileNotFoundError:
+                raise RuntimeError("yt-dlp tidak ditemukan di container.")
+            except subprocess.TimeoutExpired:
+                raise RuntimeError("Unduhan video via yt-dlp melebihi batas waktu (75 detik).")
+
+            files = [
+                f for f in os.listdir(tmpdir)
+                if not f.endswith((".part", ".ytdl", ".temp")) and os.path.isfile(os.path.join(tmpdir, f))
+            ]
+            if not files:
+                if proc.returncode != 0:
+                    err = (proc.stderr or proc.stdout or "").strip().splitlines()
+                    detail = err[-1] if err else f"exit code {proc.returncode}"
+                    if use_section:
+                        logger.info("yt-dlp section download failed, retrying full clip: %s", detail)
+                        return None
+                    raise RuntimeError(f"Gagal mengunduh video: {detail[:240]}")
+                return None
+
+            fpath = os.path.join(tmpdir, sorted(files)[0])
+            size = os.path.getsize(fpath)
+            if size <= 0:
+                return None
+            if size > cap:
+                raise ValueError(
+                    f"Ukuran video ({size / (1024 * 1024):.1f} MB) melebihi batas {cap_mb} MB."
+                )
+            with open(fpath, "rb") as fh:
+                return fh.read(), os.path.basename(fpath)
+
+    want_section = start_sec is not None or end_sec is not None
+    if want_section:
+        res = _run(use_section=True)
+        if res is not None:
+            return res[0], res[1], True
+
+    res = _run(use_section=False)
+    if res is None:
+        raise RuntimeError("Video tidak bisa diunduh (mungkin private, terlalu besar, atau tidak didukung).")
+    return res[0], res[1], False
+
+
+def analyze_video_url(
+    url: str,
+    *,
+    question: str | None = None,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+) -> str:
+    """Download and analyze a video URL (direct file or TikTok/Reels/X/Reddit/YouTube via yt-dlp)."""
+    cleaned = _validate_public_video_url(url)
+    url_hash = f"url-{hashlib.sha256(cleaned.encode()).hexdigest()[:16]}"
+    ckey = (
+        url_hash,
+        round(float(start_sec), 1) if start_sec is not None else None,
+        round(float(end_sec), 1) if end_sec is not None else None,
+    )
+    if _cache_get(ckey) is not None:
+        return analyze_video(
+            b"\x00",
+            question=question,
+            filename=os.path.basename(urlparse(cleaned).path) or "video.mp4",
+            start_sec=start_sec,
+            end_sec=end_sec,
+            cache_key=url_hash,
+        )
+
+    clipped = False
+    fname = os.path.basename(urlparse(cleaned).path) or "video.mp4"
+    raw_bytes: bytes | None = None
+
+    if _looks_like_direct_video_url(cleaned):
+        try:
+            raw_bytes = download_video_url(cleaned)
+        except ValueError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.info("Direct video download failed for %s, trying yt-dlp: %s", cleaned, exc)
+
+    if raw_bytes is None:
+        raw_bytes, fname, clipped = download_video_via_ytdlp(
+            cleaned, start_sec=start_sec, end_sec=end_sec
+        )
+
+    seg_label = None
+    if clipped and (start_sec is not None or end_sec is not None):
+        seg_label = f"{format_timestamp(start_sec or 0)}–{format_timestamp(end_sec or (start_sec or 0) + 60)}"
+
+    return analyze_video(
+        raw_bytes,
+        question=question,
+        filename=fname,
+        start_sec=None if clipped else start_sec,
+        end_sec=None if clipped else end_sec,
+        cache_key=url_hash,
+        cache_window=(start_sec, end_sec) if clipped else None,
+        segment_label=seg_label,
+    )
+
+
 def analyze_video(
     video_bytes: bytes,
     *,
@@ -464,6 +650,8 @@ def analyze_video(
     start_sec: float | None = None,
     end_sec: float | None = None,
     cache_key: str | None = None,
+    cache_window: tuple[float | None, float | None] | None = None,
+    segment_label: str | None = None,
 ) -> str:
     """Analyze a video clip and return a structured textual analysis for the LLM."""
     if not video_bytes:
@@ -477,16 +665,17 @@ def analyze_video(
 
     q = (question or "").strip()
 
-    if _native_enabled() and start_sec is None and end_sec is None:
+    if _native_enabled() and start_sec is None and end_sec is None and segment_label is None and len(video_bytes) > 1:
         native_ans = _call_native_video(video_bytes, filename=filename, question=q)
         if native_ans:
             return f"[Analisis Video: {filename}]\n{native_ans}"
 
     key_hash = cache_key or hashlib.sha256(video_bytes).hexdigest()[:16]
+    win_s, win_e = cache_window if cache_window is not None else (start_sec, end_sec)
     ckey = (
         key_hash,
-        round(float(start_sec), 1) if start_sec is not None else None,
-        round(float(end_sec), 1) if end_sec is not None else None,
+        round(float(win_s), 1) if win_s is not None else None,
+        round(float(win_e), 1) if win_e is not None else None,
     )
     cached = _cache_get(ckey)
 
@@ -538,7 +727,9 @@ def analyze_video(
     dur_str = format_timestamp(meta["duration"]) if meta.get("duration") else "?"
     res_str = f"{meta['width']}x{meta['height']}" if meta.get("width") and meta.get("height") else "?"
     window_str = ""
-    if start_sec is not None or end_sec is not None:
+    if segment_label:
+        window_str = f" | segmen {segment_label}"
+    elif start_sec is not None or end_sec is not None:
         window_str = f" | segmen {format_timestamp(start_sec or 0)}–{format_timestamp(end_sec or meta.get('duration') or 0)}"
     meta_line = (
         f"{filename} | durasi {dur_str}{cached.get('truncated_note', '')}{window_str} "

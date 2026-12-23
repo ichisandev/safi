@@ -23,6 +23,7 @@ install_requires = [
     ## link reading + web search
     "trafilatura>=1.6",
     "youtube-transcript-api>=0.6",
+    "yt-dlp",
     "ddgs>=9,<10",
     ## file reader
     "python-multipart>=0, <1",  # file upload

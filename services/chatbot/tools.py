@@ -388,7 +388,8 @@ _INSPECT_VIDEO_TOOL = {
     "function": {
         "name": "inspect_video",
         "description": (
-            "Lihat dan analisis video/video note/animasi yang dikirim sebelumnya di chat/grup ini "
+            "Lihat dan analisis video/video note/animasi yang dikirim sebelumnya di chat/grup ini ATAU dari link video "
+            "(TikTok, Instagram Reels, X/Twitter, Reddit, YouTube untuk pertanyaan visual, atau URL file video) "
             "menggunakan frame storyboard + transkrip audio. Mendukung zoom ke rentang waktu tertentu "
             "(start_sec / end_sec) untuk melihat detail momen tertentu lebih jelas."
         ),
@@ -422,6 +423,10 @@ _INSPECT_VIDEO_TOOL = {
                 "end_sec": {
                     "type": "number",
                     "description": "Opsional: detik akhir untuk zoom ke segmen video tertentu (mis. 60).",
+                },
+                "url": {
+                    "type": "string",
+                    "description": "URL video langsung atau link TikTok/Instagram Reels/X/Reddit/YouTube (opsional).",
                 },
             },
             "required": ["question"],
@@ -886,6 +891,7 @@ def _execute_tool(
 
     if name == "inspect_video":
         question = (args.get("question") or "").strip() or "Jelaskan apa yang terjadi di video ini."
+        direct_url = (args.get("url") or "").strip()
         start_sec = args.get("start_sec")
         end_sec = args.get("end_sec")
         try:
@@ -896,6 +902,18 @@ def _execute_tool(
             end_sec = float(end_sec) if end_sec is not None else None
         except (TypeError, ValueError):
             end_sec = None
+
+        if direct_url:
+            try:
+                return video.analyze_video_url(
+                    direct_url,
+                    question=question,
+                    start_sec=start_sec,
+                    end_sec=end_sec,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("inspect_video url failed: %s", exc)
+                return f"Gagal menganalisis video: {exc}"
 
         rec = None
         raw_id = args.get("video_id")
@@ -1228,7 +1246,7 @@ _SLOW_TOOL_TIMEOUTS = {
     "generate_image": 120.0,
     "deep_research": 60.0,
     "analyze_youtube": 60.0,
-    "inspect_video": 90.0,
+    "inspect_video": 120.0,
 }
 _MAX_TOOL_RESULT_CHARS = int(os.environ.get("MAX_TOOL_RESULT_CHARS", "8000"))
 

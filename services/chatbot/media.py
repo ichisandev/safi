@@ -71,15 +71,17 @@ def classify_attachment(filename: str, content_type: str | None = None) -> str:
 
 
 def transcribe_audio(audio_bytes: bytes, filename: str = "voice.ogg") -> str | None:
-    base_url = os.environ.get(
-        "AUDIO_BASE_URL",
-        os.environ.get("LLM_BASE_URL", "https://openrouter.ai/api/v1"),
+    base_url = (
+        os.environ.get("AUDIO_BASE_URL")
+        or os.environ.get("LLM_BASE_URL")
+        or "https://openrouter.ai/api/v1"
     ).rstrip("/")
-    api_key = os.environ.get(
-        "AUDIO_API_KEY",
-        os.environ.get("LLM_API_KEY", ""),
+    api_key = (
+        os.environ.get("AUDIO_API_KEY")
+        or os.environ.get("LLM_API_KEY")
+        or ""
     )
-    model = os.environ.get("AUDIO_MODEL", "whisper-1")
+    model = os.environ.get("AUDIO_MODEL") or "whisper-1"
     try:
         poster = _get_client().post if httpx.post is _ORIGINAL_HTTPX_POST else httpx.post
         resp = poster(
