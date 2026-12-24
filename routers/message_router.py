@@ -29,23 +29,30 @@ def should_engage(
     is_reply_to_bot: bool = False,
     channel_mode: str = "normal",
     nicknames=None,
+    triggers=None,
 ) -> bool:
     """Pure trigger decision: decide whether Safi should reply to a Telegram message."""
     if channel_mode == "muted":
         return False
     if channel_mode == "active":
         return True
-    if is_private or is_mentioned or is_reply_to_bot:
+    if is_private:
         return True
-    return bool(re.search(regex.get_regex(nicknames), (content or "").lower()))
+    active = store.DEFAULT_CHANNEL_TRIGGERS if triggers is None else {str(t).lower() for t in triggers}
+    if "mention" in active and is_mentioned:
+        return True
+    if "reply" in active and is_reply_to_bot:
+        return True
+    if "regex" in active and re.search(regex.get_regex(nicknames), (content or "").lower()):
+        return True
+    return False
 
 
 def _is_bot_mentioned(msg, bot_username: str | None) -> bool:
     if not bot_username:
         return False
-    target = f"@{bot_username.lower()}"
     text = (msg.text or msg.caption or "").lower()
-    return target in text
+    return bool(re.search(rf"(?<!\w)@{re.escape(bot_username.lower())}(?!\w)", text))
 
 
 def _is_reply_to_bot(msg, bot_id) -> bool:
@@ -142,6 +149,7 @@ async def route(update, context):
     bot_id = getattr(bot_user, "id", None)
     bot_username = getattr(bot_user, "username", None)
     channel_mode = store.get_channel_mode(chat_id)
+    channel_triggers = store.get_channel_triggers(chat_id)
     nicknames = store.get_nicknames(guild_id) if guild_id is not None else None
 
     if not should_engage(
@@ -151,6 +159,7 @@ async def route(update, context):
         is_reply_to_bot=_is_reply_to_bot(msg, bot_id),
         channel_mode=channel_mode,
         nicknames=nicknames,
+        triggers=channel_triggers,
     ):
         if channel_mode != "muted":
             raw_text = msg.text or msg.caption or ""

@@ -51,6 +51,38 @@ def test_channel_mode_and_custom_nicknames_store(tmp_db):
     assert store.get_nicknames("g1") is None
 
 
+def test_regex_word_boundaries_and_channel_triggers(tmp_db):
+    import re
+    from types import SimpleNamespace
+    from services.chatbot import regex
+
+    pat = regex.get_regex()  # default includes 'safi', 'fi', 'sap', etc.
+    for bad in ("fitur baru", "film bagus", "final fantasy", "wifi rumah", "sapi perah", "sapu lidi", "@safi", "@fitur", "a@fi.com"):
+        assert not re.search(pat, bad), f"Unexpected regex match on {bad!r}"
+    for good in ("fi", "fi?", "fi, tolong dong", "halo safi!", "(saphy)", "safi bantu"):
+        assert re.search(pat, good), f"Expected regex match on {good!r}"
+
+    # Mention boundary check
+    assert message_router._is_bot_mentioned(SimpleNamespace(text="halo @saphy_bot!", caption=None), "saphy_bot") is True
+    assert message_router._is_bot_mentioned(SimpleNamespace(text="halo @saphy_bot_2", caption=None), "saphy_bot") is False
+
+    # Per-chat trigger settings
+    assert store.get_channel_triggers("c1") == {"mention", "reply", "regex"}
+    saved = store.set_channel_triggers("c1", ["mention"], updated_by="admin1")
+    assert saved == ["mention"]
+    assert store.get_channel_triggers("c1") == {"mention"}
+
+    assert message_router.should_engage("hai safi", triggers={"mention"}) is False
+    assert message_router.should_engage("halo", is_reply_to_bot=True, triggers={"mention"}) is False
+    assert message_router.should_engage("halo", is_mentioned=True, triggers={"mention"}) is True
+    assert message_router.should_engage("halo", is_private=True, triggers={"mention"}) is True
+
+    with pytest.raises(ValueError):
+        store.set_channel_triggers("c1", ["invalid"])
+    assert store.clear_channel_triggers("c1") is True
+    assert store.get_channel_triggers("c1") == {"mention", "reply", "regex"}
+
+
 def test_messages_since_and_search_history(tmp_db, monkeypatch):
     store.store_message("ch1", "user", "Budi main Elden Ring seru banget", guild_id="g1", user_id="u1", author="Budi")
     store.store_message("ch1", "user", "Siti lagi bikin kopi susu", guild_id="g1", user_id="u2", author="Siti")

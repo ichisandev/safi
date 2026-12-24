@@ -7,9 +7,16 @@ from utils import config
 
 def get_regex(nicknames=None):
     raw = nicknames if nicknames else config.NICKNAME_LIST
-    names = "|".join(re.escape(str(n).strip().lower()) for n in raw if str(n).strip())
-    if not names:
-        names = "|".join(re.escape(n) for n in config.NICKNAME_LIST)
-    return (
-        r"\s(" + names + r")\b|\b(" + names + r")\s|\A(" + names + r")|@(" + names + r")"
+    cleaned = sorted(
+        {str(n).strip().lower() for n in raw if str(n).strip()},
+        key=len,
+        reverse=True,
     )
+    if not cleaned:
+        cleaned = sorted(
+            {str(n).strip().lower() for n in config.NICKNAME_LIST if str(n).strip()},
+            key=len,
+            reverse=True,
+        )
+    names = "|".join(re.escape(n) for n in cleaned)
+    return r"(?<![\w@])(?:" + names + r")(?!\w)"

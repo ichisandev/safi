@@ -186,19 +186,61 @@ async def timezone_cmd(update, context):
 
 async def channel(update, context):
     chat_id = str(update.effective_chat.id)
-    if not context.args or context.args[0].lower() == "status":
+    args = context.args or []
+    sub = args[0].lower() if args else "status"
+
+    if sub == "status":
         mode = store.get_channel_mode(chat_id)
-        await update.message.reply_text(f"Mode chat saat ini: {mode}")
+        trigs = ", ".join(sorted(store.get_channel_triggers(chat_id)))
+        await update.message.reply_text(
+            f"Mode chat saat ini: {mode}\nPemicu panggilan aktif: {trigs}"
+        )
         return
+
+    if sub in ("triggers", "trigger"):
+        rest = args[1:]
+        if not rest or rest[0].lower() == "show":
+            trigs = ", ".join(sorted(store.get_channel_triggers(chat_id)))
+            await update.message.reply_text(
+                f"Pemicu panggilan aktif di chat ini: {trigs}\n"
+                "Pakai: /channel triggers <mention|reply|regex|all|reset> (boleh gabung, mis. /channel triggers mention reply)"
+            )
+            return
+        if not await _is_admin(update, context):
+            await update.message.reply_text("Perintah ini hanya untuk admin grup 🔒")
+            return
+        raw_tokens = [
+            tok.strip().lower()
+            for part in rest
+            for tok in part.split(",")
+            if tok.strip()
+        ]
+        if any(t in ("all", "reset", "default") for t in raw_tokens):
+            store.clear_channel_triggers(chat_id)
+            trigs = ", ".join(sorted(store.DEFAULT_CHANNEL_TRIGGERS))
+            await update.message.reply_text(f"Pemicu panggilan dikembalikan ke default: {trigs} ✅")
+            return
+        try:
+            saved = store.set_channel_triggers(chat_id, raw_tokens, updated_by=update.effective_user.id)
+        except ValueError:
+            await update.message.reply_text(
+                "Pemicu tidak valid. Pilih kombinasi dari: mention, reply, regex (atau 'all' / 'reset').\n"
+                "Contoh: /channel triggers mention reply"
+            )
+            return
+        await update.message.reply_text(f"Pemicu panggilan chat ini diubah ke: {', '.join(saved)} ✅")
+        return
+
     if not await _is_admin(update, context):
         await update.message.reply_text("Perintah ini hanya untuk admin grup 🔒")
         return
-    mode = context.args[0].lower()
-    if mode not in ("normal", "active", "muted"):
-        await update.message.reply_text("Pakai: /channel <normal|active|muted|status>")
+    if sub not in ("normal", "active", "muted"):
+        await update.message.reply_text(
+            "Pakai: /channel <normal|active|muted|status> atau /channel triggers <mention|reply|regex|all|reset>"
+        )
         return
-    store.set_channel_mode(chat_id, mode, updated_by=update.effective_user.id)
-    await update.message.reply_text(f"Mode chat ini diubah ke {mode} ✅")
+    store.set_channel_mode(chat_id, sub, updated_by=update.effective_user.id)
+    await update.message.reply_text(f"Mode chat ini diubah ke {sub} ✅")
 
 
 async def nickname(update, context):

@@ -121,6 +121,7 @@ CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(sent, remind_at);
 CREATE TABLE IF NOT EXISTS channel_settings (
     channel_id TEXT PRIMARY KEY,
     mode       TEXT NOT NULL DEFAULT 'normal', -- 'normal' | 'active' | 'muted'
+    triggers   TEXT,                           -- JSON list subset of ['mention', 'reply', 'regex']; NULL = all
     updated_by TEXT,
     updated_at INTEGER NOT NULL
 );
@@ -236,6 +237,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
     pref_cols = {r[1] for r in conn.execute("PRAGMA table_info(prefs)").fetchall()}
     if "timezone" not in pref_cols:
         conn.execute("ALTER TABLE prefs ADD COLUMN timezone TEXT")
+    ch_cols = {r[1] for r in conn.execute("PRAGMA table_info(channel_settings)").fetchall()}
+    if "triggers" not in ch_cols:
+        conn.execute("ALTER TABLE channel_settings ADD COLUMN triggers TEXT")
 
 
 def _connect() -> sqlite3.Connection:
@@ -1022,6 +1026,8 @@ def set_timezone(user_id, tz_name: str) -> None:
 # --------------------------------------------------------------------------- #
 
 _VALID_CHANNEL_MODES = frozenset({"normal", "active", "muted"})
+VALID_CHANNEL_TRIGGERS = frozenset({"mention", "reply", "regex"})
+DEFAULT_CHANNEL_TRIGGERS = VALID_CHANNEL_TRIGGERS
 
 
 def get_channel_mode(channel_id) -> str:
@@ -1049,6 +1055,62 @@ def set_channel_mode(channel_id, mode: str, updated_by=None) -> None:
             (str(channel_id), mode_clean, _s(updated_by), int(time.time())),
         )
         conn.commit()
+
+
+def get_channel_triggers(channel_id) -> set[str]:
+    """Return enabled trigger kinds for ``channel_id`` (subset of ``{'mention', 'reply', 'regex'}``)."""
+    with _lock:
+        conn = _connect()
+        row = conn.execute(
+            "SELECT triggers FROM channel_settings WHERE channel_id = ?",
+            (str(channel_id),),
+        ).fetchone()
+    if not row or not row["triggers"]:
+        return set(DEFAULT_CHANNEL_TRIGGERS)
+    try:
+        items = json.loads(row["triggers"])
+        if isinstance(items, list):
+            valid = {str(t).strip().lower() for t in items} & VALID_CHANNEL_TRIGGERS
+            if valid:
+                return valid
+    except (json.JSONDecodeError, TypeError):
+        pass
+    return set(DEFAULT_CHANNEL_TRIGGERS)
+
+
+def set_channel_triggers(channel_id, triggers, updated_by=None) -> list[str]:
+    """Persist enabled trigger kinds for ``channel_id`` (preserving ``mode``)."""
+    cleaned = sorted({str(t).strip().lower() for t in triggers if str(t).strip()})
+    invalid = [t for t in cleaned if t not in VALID_CHANNEL_TRIGGERS]
+    if invalid:
+        raise ValueError(f"Invalid trigger(s): {', '.join(invalid)}")
+    if not cleaned:
+        raise ValueError("At least one trigger must be enabled (mention, reply, or regex)")
+    payload = json.dumps(cleaned)
+    with _lock:
+        conn = _connect()
+        conn.execute(
+            "INSERT INTO channel_settings (channel_id, mode, triggers, updated_by, updated_at) "
+            "VALUES (?, 'normal', ?, ?, ?) "
+            "ON CONFLICT(channel_id) DO UPDATE SET triggers = excluded.triggers, "
+            "updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+            (str(channel_id), payload, _s(updated_by), int(time.time())),
+        )
+        conn.commit()
+    return cleaned
+
+
+def clear_channel_triggers(channel_id) -> bool:
+    """Reset ``channel_id`` triggers back to default (all enabled)."""
+    with _lock:
+        conn = _connect()
+        cur = conn.execute(
+            "UPDATE channel_settings SET triggers = NULL, updated_at = ? "
+            "WHERE channel_id = ? AND triggers IS NOT NULL",
+            (int(time.time()), str(channel_id)),
+        )
+        conn.commit()
+        return cur.rowcount > 0
 
 
 def get_nicknames(guild_id) -> list[str] | None:
