@@ -8,93 +8,42 @@ Sheets.
 
 ## Features
 
-- **Conversational chatbot** — Replies in Bahasa Indonesia via an OpenRouter chat
-  model, guided by a persona system prompt (`utils/config.py`). Keeps a rolling
-  per-chat message history.
-- **Persistent memory (SQLite)** — Every turn is stored. A rolling summary keeps long chats
-  in context, and durable facts about users ("suka kopi") are extracted by the LLM and
-  recalled by FTS5 keyword search. Per-chat persona (`/persona`), opt-out (`/memory optout`),
-  and explicit facts (`/remember`). Facts are scoped per group; private-chat facts never leak into groups.
-- **Tools** — The model can call `fetch_url` (articles, YouTube transcripts; SSRF-guarded),
-  `recall_memory`, `web_search`, `set_reminder`, and `log_feedback`.
-- **Name-triggered engagement** — In groups it replies when addressed by name (`safi`, `saf`, `fi`);
-  in private chats it replies to everything.
-- **Image understanding** — Reads photos (and photos in replies) and answers about them
-  using an OpenRouter vision model.
-- **Image generation** — Triggered by words like `gambarkan`, `gambarin`, `editin`
-  (OpenRouter image-capable model).
-- **Poll creation** — Generates a Telegram poll when a request contains `poll`.
-- **Model switching (`/model`)** — Sends an inline-keyboard menu of cheap/popular
-  OpenRouter models; tapping one switches the chat model at runtime (process-global,
-  resets to the env/default model on restart).
-- **Debt notes (catatan utang)** — Parses a chat request into structured debt entries
-  and appends them to a per-room Google Sheet (auto-creating the sheet from a template).
-- **Bounding box detection** — Draws labeled bounding boxes over an image (present but not
-  currently wired into the main router).
+- **Chat** in Bahasa Indonesia through any OpenAI-compatible endpoint (OpenRouter by default), with a persona system prompt (`utils/config.py`).
+- **Persistent memory (SQLite)**: every turn is stored, a rolling summary keeps long chats in context, and durable facts are extracted by the LLM and recalled with FTS5 search. Facts are scoped per group; private-chat facts are not shown in groups. Optional embeddings via `EMBEDDING_MODEL`.
+- **Tool calling.** Tool schemas live in `services/chatbot/tools.py`: `fetch_url`, `web_search`, `deep_research`, `recall_memory`, `search_history`, `set_reminder`, `schedule_task`, `manage_scheduled_tasks`, `manage_persona`, `create_poll`, `generate_image`, `inspect_image`, `inspect_video`, `analyze_youtube`, `calculate`, `convert_units`, `world_clock`, `run_python_sandbox`, `export_file`, `delete_my_message`, `log_feedback`.
+- **Name-triggered engagement.** In groups it replies when addressed by name (`safi`, `saf`, `fi`); in private chats it replies to everything.
+- **Media.** Photo understanding, video frame inspection, and audio transcription (needs a Whisper-compatible `AUDIO_*` endpoint).
+- **Image generation and polls** by keyword (`gambarkan`, `gambarin`, `editin`, `poll`) or by tool call.
+- **Debt notes (catatan utang).** Parses a chat request into debt entries and appends them to a per-room Google Sheet created from a template (`services/embed_component/bill_note.py`).
+- **Model switching** with `/model`: an inline keyboard picks the chat model at runtime; the choice is persisted and loaded on start.
 
 ## Commands
 
-| command | effect |
-|---|---|
-| `/persona set <text>` / `show` / `reset` | per-chat persona (group admins or `ADMIN_IDS`) |
-| `/remember <text>` | teach a fact about yourself (`predikat: objek` or free text) |
-| `/memory show` / `optout` / `optin` / `delete <id>` | view or control what is remembered about you |
-| `/forget` | delete stored facts about yourself, or about the user whose message you reply to (admin) |
-| `/reminders`, `/cancel_reminder <id>` | list or cancel pending reminders |
-| `/model` | switch the chat model (process-global) |
-| `safi reset` | clear this chat's history and summary (facts are kept) |
+Registered in `main.py`; behavior is in `services/embed_component/memory_cmds.py`.
 
-## Architecture
+`/start`, `/model`, `/persona`, `/remember`, `/forget`, `/memory`, `/reminders`, `/cancel_reminder`, `/tldr`, `/timezone`, `/channel`, `/nickname`, `/briefing`, `/birthday`, `/lore`, `/feedback`, `/stats`, `/tasks`.
+
+Persona and forget-for-others are limited to group admins or `ADMIN_IDS`.
+
+## Layout
 
 ```
-main.py                     # Telegram app bootstrap + polling
-└── routers/
-    ├── main_router.py      # Entry dispatch for updates
-    └── message_router.py   # Core routing: trigger detection + feature dispatch
-memory/
-└── store.py                # SQLite: messages, summary, facts (+FTS5), persona, prefs, reminders
-services/
-├── chatbot/
-│   ├── chatbot.py          # Reply flow: context -> tool loop -> chunked reply -> background learning
-│   ├── brain.py            # Context assembly, compaction, fact extraction, recall
-│   ├── tools.py            # LLM tool schemas, dispatch, tool-use loop
-│   ├── gemini.py           # OpenRouter (OpenAI-compatible) client: chat(), chat_message(), generate_content()
-│   ├── urlreader.py        # fetch_url backend (httpx + trafilatura, OG meta, Lightpanda fallback)
-│   ├── websearch.py        # SearXNG → Bing via Lightpanda → ddgs, top pages fetched
-│   ├── regex.py            # "is the bot addressed?" regex
-│   └── content_fetcher.py  # Downloads Telegram images (base64 / PIL)
-├── embed_component/
-│   ├── memory_cmds.py      # /persona /remember /forget /memory /reminders + reminder delivery job
-│   ├── model_switch.py     # /model picker
-│   ├── poll.py             # Poll generation (JSON prompt)
-│   ├── generate_image.py   # OpenRouter image generation
-│   ├── generate_bounding_box.py  # OpenRouter vision object detection + drawing
-│   └── bill_note.py        # Debt parsing (JSON prompt) + Google Sheets writer
-└── agents/
-    └── link_reader.py      # (Disabled) Selenium screenshot of links
-utils/
-├── config.py               # Bot name, nicknames, system prompt, limits
-├── logger.py               # Terminal logging of messages
-└── intent.py               # (Legacy Discord intents; unused)
+main.py                      Telegram app bootstrap, command handlers, polling
+routers/                     Update dispatch and trigger detection
+memory/store.py              SQLite store: messages, summary, facts (FTS5), persona, prefs, reminders
+services/chatbot/            Reply flow, context/brain, tools, OpenRouter client (gemini.py), search, media, video
+services/embed_component/    Slash commands, polls, image generation, bounding boxes, debt notes
+services/agents/             Image and link-reader helpers
+utils/                       Config, logging, metrics
+searxng/settings.yml         SearXNG sidecar config
+tests/                       pytest suite
 ```
 
-> Note: the LLM client module is still named `gemini.py` for import compatibility,
-> but it is now a generic OpenAI-compatible client that talks to OpenRouter.
-
-### Request flow
-
-1. `main.py` starts a `python-telegram-bot` application in polling mode.
-2. Text and photo messages are routed to `main_router.route` → `message_router.route`.
-3. The message is stored in SQLite; in groups the router checks the nickname regex.
-4. If engaged, it dispatches based on content:
-   - contains `poll` → `poll.main`
-   - contains an image trigger word → `generate_image.main`
-   - contains a debt trigger phrase → `bill_note.main`
-   - otherwise → `chatbot.main` (persona + summary + recalled facts + recent turns, tool loop)
+`services/chatbot/gemini.py` keeps its old name for import compatibility. It is a generic OpenAI-compatible client.
 
 ## Requirements
 
-- Python 3.10
+- Python 3.10+ (the Docker image uses 3.12)
 - An OpenRouter API key (or any OpenAI-compatible endpoint)
 - (For debt notes) A Google Cloud service account with Sheets + Drive access
 
@@ -121,7 +70,13 @@ Environment variables:
 | `MEMORY_DB_PATH`         | SQLite file (default `memory/safi_memory.db`)                  |
 | `ADMIN_IDS`              | Comma-separated Telegram user IDs with admin rights            |
 | `ENABLE_BROWSER`, `LIGHTPANDA_CDP` | JS-page rendering via a Lightpanda sidecar (optional) |
-| `SEARXNG_URL`, `SEARXNG_SECRET` | Private SearXNG sidecar for `web_search` (compose sets the URL) |
+| `SEARXNG_URL`, `SEARXNG_SECRET` | Private SearXNG sidecar for `web_search`; the secret is required by the `standalone` profile |
+| `AUDIO_BASE_URL`, `AUDIO_API_KEY`, `AUDIO_MODEL` | Whisper-compatible transcription endpoint (compose defaults to `unmei-whisper`) |
+| `VIDEO_*` | Video inspection limits and model (`VIDEO_MODEL`, `VIDEO_NATIVE`, `VIDEO_MAX_FRAMES`, ...) |
+| `EMBEDDING_MODEL` | Enables embedding-based recall when set |
+| `ENABLE_PYTHON_SANDBOX` | `0` disables the `run_python_sandbox` tool (default on) |
+| `LLM_FAST_MODEL`, `LLM_FALLBACK_MODEL`, `LLM_STREAM`, `PASSIVE_FACT_EXTRACTION` | Optional tuning, see `.env.example` |
+| `FEEDBACK_PATH`, `LOG_LEVEL` | Feedback log file; log verbosity |
 
 Additional files expected at runtime (git-ignored):
 
@@ -141,7 +96,7 @@ chosen via the `LLM_MODEL` / `VISION_MODEL` / `IMAGE_MODEL` env vars.
 
 ```bash
 # Create and activate a virtual environment
-python3.10 -m venv venv
+python3 -m venv venv
 source venv/bin/activate
 
 # Install the package (and dev extras for testing)
@@ -173,46 +128,29 @@ safi catat utang ...
 ```bash
 cp .env.example .env            # then fill it in
 [ -f database.json ] || echo '{"rooms": []}' > database.json
+docker network create homelab-ai-net   # once, if it does not exist
 docker compose up -d --build
 ```
 
-Compose runs the bot plus a Lightpanda headless-browser sidecar (JS-page rendering for
-`fetch_url`, Bing fallback search) and a private SearXNG sidecar (config in
-`searxng/settings.yml`, `SEARXNG_SECRET` in `.env`), and mounts the `safi-data` volume
-at `/data` for the memory database.
+By default the `safi` service joins the external `homelab-ai-net` network and expects the sidecars `unmei-lightpanda`, `unmei-searxng` and `unmei-whisper` from the sibling Unmei-chan stack. Without them, start local Lightpanda and SearXNG sidecars with the `standalone` profile (set `SEARXNG_SECRET` in `.env`, and point `LIGHTPANDA_CDP` / `SEARXNG_URL` at `safi-lightpanda` / `safi-searxng`):
 
-The `web_search` tool tries SearXNG first, then Bing through Lightpanda, then the
-`ddgs` library, and attaches the extracted text of the top 2 result pages.
-DuckDuckGo is not queried directly: the host ISP DNS-blocks it and it serves
-headless browsers a bot challenge.
+```bash
+docker compose --profile standalone up -d --build
+```
 
-Plain `docker run -v safi-data:/data safi:latest` also works; without the sidecars
-search falls back to `ddgs` and the browser fallback is skipped.
+The `safi-data` volume at `/data` holds the memory database. `web_search` tries SearXNG, then Bing through Lightpanda, then the `ddgs` library, and attaches the text of the top result pages. To use debt notes, uncomment the `gapi-credentials.json` mount in `docker-compose.yml`.
 
 ## Tests
 
 ```bash
+pip install -e ".[dev]"
 pytest
 ```
 
 ## Deployment
 
-Deployment is automated via GitHub Actions (`.github/workflows/deploy.yml`).
-On push to the `development` branch (or when a PR is closed), the workflow SSHes
-into a VPS, pulls the latest `development` commit, rebuilds the Docker image, and
-restarts the `project-safi` container with the `safi-data` volume.
+`.github/workflows/deploy.yml` runs on pushes to `development` and when a pull request is closed. It SSHes into a VPS, rebuilds the image, and restarts the `project-safi` container with the `safi-data` volume. It needs the repository secrets `VPS_KEY` and `VPS_IP`.
 
-Required repository secrets: `VPS_KEY` (SSH private key) and `VPS_IP`.
+## License
 
-## Testing
-
-```bash
-pytest
-```
-
-(`pytest` and `pytest-cov` are included in the `dev` extras. No test suite ships
-with the repository yet.)
-
-## Author
-
-Muhammad Nur Ichsan
+[MIT](LICENSE). Copyright (c) 2026 Muhammad Nur Ichsan.
