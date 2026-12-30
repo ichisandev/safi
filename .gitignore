@@ -10,3 +10,10 @@ feedback.json
 __pycache__/
 project_safi.egg-info/
 .vscode/
+
+*.egg-info/
+memory/*.json
+.env.*
+!.env.example
+*.pyc
+.pytest_cache/
